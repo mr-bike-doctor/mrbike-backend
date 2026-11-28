@@ -38,6 +38,14 @@ const amountMatches = (expected, actual) => {
   return Math.abs(expectedNumber - actualNumber) <= AMOUNT_TOLERANCE
 }
 
+// Money PayU confirmed but reconcilePayuPayment refused to apply to the
+// booking. Each needs a person to look at it; none is ever auto-resolved.
+const REVIEW_FLAGS = ["amount_mismatch", "duplicate_paid_attempt", "orphaned_after_method_switch"]
+const reviewFlagsOf = (payment) => REVIEW_FLAGS.filter((flag) => payment?.metadata?.[flag] === true)
+
+const UNDER_VERIFICATION_MESSAGE =
+  "Payment already received for this booking and is under verification. Do not collect it again."
+
 // Advance a booking to ready_for_delivery once its QR payment is confirmed
 // SUCCESS — mirrors confirmCashReceived so both payment methods land in the
 // same place: invoice generated, wallet settled, delivery OTP issued.
@@ -408,9 +416,34 @@ const generateUPIQRCode = async (req, res) => {
     lockedBookingId = booking_id
     paymentOrderLockToken = await acquirePaymentOrderLock(booking_id)
 
+    // The booking is still payment_selected, so a SUCCESS row here was never
+    // applied to it. Finish a half-processed confirmation through the normal
+    // verifier; anything it refuses (flagged) is money already received and
+    // must not be collected a second time.
     const existingPayment = await Payment.findOne({ booking_id, order_status: "SUCCESS" })
     if (existingPayment) {
-      return res.status(400).json({ success: false, message: "Payment already completed for this booking" })
+      let verdict = { state: "PAID", isPaid: false }
+      if (isPayuQr(existingPayment) && reviewFlagsOf(existingPayment).length === 0) {
+        try {
+          verdict = await reconcilePayuPayment(existingPayment, req.app.get("io"))
+        } catch (verifyError) {
+          console.error("[PAYU_QR] Could not re-verify the received payment", {
+            orderId: existingPayment.orderId,
+            message: verifyError.message,
+          })
+        }
+      }
+      const fresh = (await Payment.findById(existingPayment._id)) || existingPayment
+      const data = qrResponseData(fresh, { status: "SUCCESS", is_paid: verdict.isPaid, qr_code: null, upi_intent: null })
+      if (verdict.isPaid) {
+        return res.status(200).json({ success: true, message: "Payment already received", data })
+      }
+      return res.status(409).json({
+        success: false,
+        code: "PAYMENT_UNDER_VERIFICATION",
+        message: UNDER_VERIFICATION_MESSAGE,
+        data: { ...data, under_verification: true },
+      })
     }
 
     // Reuse before re-mint. The dealer app opens this screen on every mount;
@@ -434,10 +467,15 @@ const generateUPIQRCode = async (req, res) => {
 
       if (verdict.state === "PAID") {
         const fresh = await Payment.findById(pending._id)
-        return res.status(200).json({
-          success: true,
-          message: verdict.isPaid ? "Payment already received" : "Payment received — pending reconciliation",
-          data: qrResponseData(fresh, { status: "SUCCESS", is_paid: verdict.isPaid, qr_code: null, upi_intent: null }),
+        const data = qrResponseData(fresh, { status: "SUCCESS", is_paid: verdict.isPaid, qr_code: null, upi_intent: null })
+        if (verdict.isPaid) {
+          return res.status(200).json({ success: true, message: "Payment already received", data })
+        }
+        return res.status(409).json({
+          success: false,
+          code: "PAYMENT_UNDER_VERIFICATION",
+          message: UNDER_VERIFICATION_MESSAGE,
+          data: { ...data, under_verification: true },
         })
       }
       if (verdict.state === "PENDING" && pending.metadata?.qr_code && amountMatches(amount, pending.orderAmount)) {
@@ -506,7 +544,7 @@ const generateUPIQRCode = async (req, res) => {
     if (error.code === "PAYMENT_ORDER_LOCKED" || error.code === "PAYMENT_ALREADY_PAID") {
       return res.status(409).json({ success: false, message: error.message })
     }
-    if (["PAYU_QR_UNAVAILABLE", "PAYU_CLEANUP_FAILED", "PAYU_NOT_CONFIGURED"].includes(error.code)) {
+    if (["PAYU_QR_UNAVAILABLE", "PAYU_DBQR_NOT_ENABLED", "PAYU_CLEANUP_FAILED", "PAYU_NOT_CONFIGURED"].includes(error.code)) {
       return res.status(502).json({
         success: false,
         code: error.code,
@@ -546,6 +584,7 @@ const checkPaymentStatus = async (req, res) => {
           local_status: payment.order_status,
           amount: payment.orderAmount,
           is_paid: payment.order_status === "SUCCESS" && payment.metadata?.amount_mismatch !== true,
+          under_verification: payment.order_status === "SUCCESS" && payment.metadata?.amount_mismatch === true,
         },
       })
     }
@@ -574,6 +613,10 @@ const checkPaymentStatus = async (req, res) => {
         expiry_time: payment.metadata?.expiry_time || null,
         gateway: PAYU_GATEWAY,
         is_paid: verdict.isPaid,
+        // PayU confirmed the money but it was not applied to the booking
+        // (amount mismatch / duplicate / paid after a method switch). The app
+        // must stop and must not offer another way to collect.
+        under_verification: verdict.state === "PAID" && !verdict.isPaid,
       },
     })
   } catch (error) {
@@ -632,15 +675,10 @@ const payuWebhook = async (req, res) => {
     )
     console.log(`[PAYU_WEBHOOK] ${payment.orderId} → ${verdict.state} (paid=${verdict.isPaid})`)
 
-    const io = req.app.get("io")
-    if (verdict.isPaid && io) {
-      io.emit("payment:success", {
-        order_id: payment.orderId,
-        booking_id: payment.booking_id,
-        amount: payment.orderAmount,
-        status: "SUCCESS",
-      })
-    }
+    // No global broadcast: no client listened to "payment:success", and it
+    // leaked order/booking ids and amounts to every connected socket. The
+    // customer is told through its own room (booking:ready_for_delivery) and
+    // the dealer app learns the result from its status poll.
     res.status(200).json({ success: true, message: "Webhook processed" })
   } catch (error) {
     console.error("[PAYU_WEBHOOK] Error:", error.message)
@@ -778,7 +816,7 @@ const getAllQRPayments = async (req, res) => {
       success: true,
       message: "QR Payments fetched successfully",
       data: {
-        payments,
+        payments: payments.map((payment) => ({ ...payment.toObject(), review_flags: reviewFlagsOf(payment) })),
         pagination: {
           currentPage: Number.parseInt(page),
           totalPages: Math.ceil(total / Number.parseInt(limit)),
@@ -792,8 +830,72 @@ const getAllQRPayments = async (req, res) => {
   }
 }
 
+/**
+ * Admin: PayU payments that need manual review — money PayU confirmed that
+ * was NOT applied to the booking (amount mismatch, a second paid attempt, or
+ * paid after the dealer switched method). Newest first.
+ * GET /bikedoctor/payu/flagged?flag=amount_mismatch&page=1&limit=20
+ */
+const getFlaggedPayments = async (req, res) => {
+  try {
+    const page = Math.max(1, Number.parseInt(req.query.page, 10) || 1)
+    const limit = Math.min(100, Math.max(1, Number.parseInt(req.query.limit, 10) || 20))
+    const { flag } = req.query
+    if (flag && !REVIEW_FLAGS.includes(flag)) {
+      return res.status(400).json({ success: false, message: `flag must be one of: ${REVIEW_FLAGS.join(", ")}` })
+    }
+    const flagsToMatch = flag ? [flag] : REVIEW_FLAGS
+    const filters = {
+      "metadata.gateway": PAYU_GATEWAY,
+      $or: flagsToMatch.map((name) => ({ [`metadata.${name}`]: true })),
+    }
+
+    const [payments, total] = await Promise.all([
+      Payment.find(filters)
+        .populate("booking_id", "bookingId status payment_method payment_status customerTotal discountAmount")
+        .populate("dealer_id", "name shopName phone")
+        .populate("user_id", "first_name last_name phone")
+        .sort({ updatedAt: -1 })
+        .skip((page - 1) * limit)
+        .limit(limit)
+        .lean(),
+      Payment.countDocuments(filters),
+    ])
+
+    res.status(200).json({
+      success: true,
+      message: "Payments needing review fetched successfully",
+      data: {
+        payments: payments.map((payment) => ({
+          payment_id: payment._id,
+          order_id: payment.orderId,
+          booking: payment.booking_id,
+          dealer: payment.dealer_id,
+          customer: payment.user_id,
+          order_amount: payment.orderAmount,
+          verified_amount: payment.verified_amount ?? payment.metadata?.verified_amount ?? null,
+          order_status: payment.order_status,
+          transaction_id: payment.transaction_id,
+          utr_number: payment.utr_number,
+          review_flags: reviewFlagsOf(payment),
+          verified_at: payment.metadata?.verified_at || null,
+          updated_at: payment.updatedAt,
+        })),
+        pagination: { currentPage: page, totalPages: Math.ceil(total / limit), totalRecords: total },
+      },
+    })
+  } catch (error) {
+    console.error("Get Flagged Payments Error:", error.message)
+    res.status(500).json({ success: false, message: "Failed to fetch payments needing review" })
+  }
+}
+
 module.exports = {
   generateUPIQRCode,
+  getFlaggedPayments,
+  reconcilePayuPayment,
+  REVIEW_FLAGS,
+  reviewFlagsOf,
   checkPaymentStatus,
   payuWebhook,
   getPaymentByBooking,

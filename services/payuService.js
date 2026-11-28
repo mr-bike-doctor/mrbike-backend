@@ -205,6 +205,12 @@ const createDynamicQr = async ({ txnid, amount, bookingId, dealerId, customer, c
       message: reason || null,
       keys: Object.keys(data || {}),
     })
+    if (String(errorCode || "").toUpperCase() === "E308") {
+      throw qrError(
+        "PayU DBQR is not enabled for this merchant account (E308). Ask PayU to activate DBQR for the test merchant MID; do not switch to production.",
+        "PAYU_DBQR_NOT_ENABLED",
+      )
+    }
     throw qrError(
       `PayU did not return a UPI QR${reason ? `: ${reason}` : ""}${errorCode ? ` (${errorCode})` : ""}`,
     )

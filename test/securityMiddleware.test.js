@@ -1,6 +1,6 @@
 const assert = require("assert");
 const validateRequest = require("../middlewares/requestValidation");
-const { selectLimiter, limiters } = require("../middlewares/rateLimits");
+const { selectLimiter, limiters, paymentStatus } = require("../middlewares/rateLimits");
 
 function validate({ url = "/test", method = "GET", body = {}, query = {}, params = {} }) {
   let result = { next: false };
@@ -27,7 +27,54 @@ assert.strictEqual(validate({ url: "/bikedoctor/userAuth/otpVerify", method: "PO
 
 assert.strictEqual(selectLimiter({ path: "/bikedoctor/userAuth/otpVerify" }), limiters.otpVerify);
 assert.strictEqual(selectLimiter({ path: "/bikedoctor/payment/initiate" }), limiters.payment);
+// PayU status polling has its own read budget; creating/cancelling QRs does not.
+// Polling runs after participant authentication on its own actor-keyed limiter.
+assert.strictEqual(selectLimiter({ path: "/bikedoctor/payu/status/BDQ123", method: "GET" }), null);
+assert.strictEqual(selectLimiter({ path: "/bikedoctor/cashfree/status/BDQ123", method: "GET" }), null);
+assert.strictEqual(selectLimiter({ path: "/bikedoctor/payu/status/BDQ123", method: "POST" }), limiters.payment);
+assert.strictEqual(selectLimiter({ path: "/bikedoctor/payu/generate-qr", method: "POST" }), limiters.payment);
+assert.strictEqual(selectLimiter({ path: "/bikedoctor/payu/cancel/BDQ123", method: "DELETE" }), limiters.payment);
 assert.strictEqual(selectLimiter({ path: "/bikedoctor/customers/getReferralSummary" }), limiters.referral);
 assert.strictEqual(selectLimiter({ path: "/bikedoctor/ticket/create/abc" }), limiters.support);
 
-console.log("Security middleware tests passed");
+// Behaviour: a dealer polling one QR every 4s for a full 15-minute window
+// (225 reads) plus a few manual "Check Status" taps stays under the status
+// budget, while the shared payment budget would have cut it off at 61.
+(async () => {
+  const hit = (limiter, ip, actor) =>
+    new Promise((resolve) => {
+      const req = { ip, auth: actor, method: "GET", path: "/bikedoctor/payu/status/BDQ123", app: { get: () => 1 }, headers: {} };
+      const res = {
+        statusCode: 200,
+        setHeader() {},
+        getHeader() {},
+        status(code) { this.statusCode = code; return this; },
+        json() { resolve(this.statusCode); return this; },
+        send() { resolve(this.statusCode); return this; },
+        on() {},
+      };
+      limiter(req, res, () => resolve(200));
+    });
+
+  for (let i = 1; i <= 450; i += 1) {
+    assert.strictEqual(await hit(paymentStatus, "10.0.0.1", { role: "dealer", id: "dealer-1" }), 200, `status poll ${i} allowed`);
+  }
+  assert.strictEqual(await hit(paymentStatus, "10.0.0.1", { role: "dealer", id: "dealer-2" }), 200,
+    "a second dealer behind the same IP has an independent budget");
+  for (let i = 451; i <= 500; i += 1) {
+    assert.strictEqual(await hit(paymentStatus, "10.0.0.1", { role: "dealer", id: "dealer-1" }), 200,
+      `dealer budget request ${i} allowed`);
+  }
+  assert.strictEqual(await hit(paymentStatus, "10.0.0.1", { role: "dealer", id: "dealer-1" }), 429,
+    "the same dealer is throttled after its own budget");
+  let blockedAt = null;
+  for (let i = 1; i <= 61 && blockedAt === null; i += 1) {
+    if ((await hit(limiters.payment, "10.0.0.2")) === 429) blockedAt = i;
+  }
+  assert.strictEqual(blockedAt, 61, "QR initiation remains on the stricter payment budget");
+
+  console.log("Security middleware tests passed");
+})().catch((error) => {
+  console.error(error);
+  process.exit(1);
+});

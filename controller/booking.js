@@ -18,6 +18,9 @@ const {
   cancelPendingPaymentSessions,
   acquirePaymentOrderLock,
   releasePaymentOrderLock,
+  findReceivedPayment,
+  paymentSessionConflict,
+  RECEIVED_PAYMENT_CONFLICT,
 } = require("../helper/paymentSession")
 const {
   PostServiceEditError,
@@ -26,6 +29,7 @@ const {
   normalizeNotes,
   diffIds,
   sameNotes,
+  isPaymentCollected,
 } = require("../services/postServiceEdit")
 const { deleteS3Object } = require("../utils/s3Upload")
 const UserBike = require("../models/userBikeModel");
@@ -2993,8 +2997,14 @@ const selectPaymentMethod = async (req, res) => {
     // statuses (see payment_status guard below and confirmCashReceived /
     // advanceBookingAfterOnlinePayment), so this list also implicitly blocks
     // changes after payment_success/ready_for_delivery/delivered/cancelled.
+    //
+    // `completed` is the legacy pre-payment state some older bookings still
+    // sit in (see services/postServiceEdit.js). It is accepted only while no
+    // payment has been collected, so a delivered-and-paid booking can never
+    // re-enter the payment flow.
     const PAYMENT_METHOD_SELECTABLE_STATUSES = ["awaiting_payment", "payment_selected"];
-    if (!PAYMENT_METHOD_SELECTABLE_STATUSES.includes(bookingDoc.status)) {
+    const legacyUnpaidCompleted = bookingDoc.status === "completed" && !isPaymentCollected(bookingDoc);
+    if (!PAYMENT_METHOD_SELECTABLE_STATUSES.includes(bookingDoc.status) && !legacyUnpaidCompleted) {
       return res.status(400).json({
         success: false,
         message: `Cannot select payment method. Current status: ${bookingDoc.status}. Expected one of: ${PAYMENT_METHOD_SELECTABLE_STATUSES.join(", ")}`,
@@ -3015,7 +3025,22 @@ const selectPaymentMethod = async (req, res) => {
     // choice (e.g. dealer switched ONLINE → CASH after a QR was shown) so a
     // stale, abandoned order can never be paid later and mistaken by the
     // webhook for the customer's current session.
-    await cancelPendingPaymentSessions(bookingDoc._id);
+    //
+    // Money that already arrived (a SUCCESS row not yet applied to the
+    // booking) blocks every switch: collecting again would double-charge.
+    if (await findReceivedPayment(bookingDoc._id)) {
+      return res.status(409).json({ success: false, ...RECEIVED_PAYMENT_CONFLICT });
+    }
+    try {
+      await cancelPendingPaymentSessions(bookingDoc._id);
+    } catch (cancelError) {
+      console.error("[SELECT-PAYMENT] Pending PayU session could not be retired", {
+        bookingId: String(bookingDoc._id),
+        code: cancelError.code || null,
+        message: cancelError.message,
+      });
+      return res.status(409).json({ success: false, ...paymentSessionConflict(cancelError) });
+    }
 
     bookingDoc.payment_method = payment_method;
     bookingDoc.status = "payment_selected";
@@ -3071,11 +3096,13 @@ const selectPaymentMethod = async (req, res) => {
         data: {
           bookingId,
           status: "payment_selected",
-          amount: bookingDoc.totalBill,
+          // What the QR will charge: generate-qr bills booking.amountDue
+          // (customerTotal − discountAmount) and ignores any client amount.
+          amount: bookingDoc.amountDue,
           next_step: {
             method: "POST",
             path: "/bikedoctor/payu/generate-qr",
-            body: { booking_id: bookingId, amount: bookingDoc.totalBill },
+            body: { booking_id: bookingId },
           },
         },
       });
@@ -3127,15 +3154,30 @@ const selectPaymentMethod = async (req, res) => {
 
 // 3. Dealer confirms cash received from customer
 // POST /bookings/:bookingId/confirm-cash-received  { user_id }
+// Ways a dealer can confirm money they collected themselves (not via PayU).
+const CASH_COLLECTION_MODES = Object.freeze(["CASH", "ONLINE_DIRECT"]);
+
 const confirmCashReceived = async (req, res) => {
   try {
     const { bookingId } = req.params;
     const { user_id } = req.body;
+    // How the dealer actually received the money. Settlement is identical
+    // (the dealer holds it; commission comes from the wallet) — only the
+    // invoice's payment method differs. ONLINE_DIRECT = the customer paid the
+    // garage online directly ("Online (Already Paid)" in the dealer app).
+    const collectionMode =
+      req.body.collection_mode == null ? "CASH" : String(req.body.collection_mode).toUpperCase();
 
     if (!bookingId || !user_id) {
       return res.status(400).json({
         success: false,
         message: "bookingId (param) and user_id (body) are required",
+      });
+    }
+    if (!CASH_COLLECTION_MODES.includes(collectionMode)) {
+      return res.status(400).json({
+        success: false,
+        message: `collection_mode must be one of: ${CASH_COLLECTION_MODES.join(", ")}`,
       });
     }
 
@@ -3177,6 +3219,11 @@ const confirmCashReceived = async (req, res) => {
       });
     }
 
+    // An online payment that already arrived must never be collected again.
+    if (await findReceivedPayment(bookingDoc._id)) {
+      return res.status(409).json({ success: false, ...RECEIVED_PAYMENT_CONFLICT });
+    }
+
     const freshOtp = generateDeliveryOtp();
     const confirmedBooking = await confirmCashReceiptAtomically(booking, {
       bookingId,
@@ -3210,7 +3257,7 @@ const confirmCashReceived = async (req, res) => {
     try {
       await generateBill({
         booking_id: bookingDoc._id,
-        payment_method: "CASH",
+        payment_method: collectionMode,
         transaction_id: null,
         _id: null,
       });

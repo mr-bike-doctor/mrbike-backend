@@ -93,8 +93,8 @@ const run = async () => {
     postHandler = async () => ({ data: { result: null, status: "failed", error: "E308", message: "  pgMerchantId should not be empty. But, received value  " } })
     await assert.rejects(
       payu.createDynamicQr({ txnid: "T4", amount: 499, bookingId: "b1", customer: {} }),
-      (error) => error.code === "PAYU_QR_UNAVAILABLE" && /pgMerchantId/.test(error.message) && /E308/.test(error.message),
-      "top-level PayU failure reason is surfaced",
+      (error) => error.code === "PAYU_DBQR_NOT_ENABLED" && /activate DBQR/.test(error.message) && /E308/.test(error.message),
+      "E308 explains that DBQR must be activated for the test merchant",
     )
   }
 

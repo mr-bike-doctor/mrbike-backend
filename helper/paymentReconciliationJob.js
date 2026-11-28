@@ -187,11 +187,14 @@ async function runOnce() {
   }
 }
 
-function start() {
+function start(io = null) {
   if (timer) return;
   runOnce();
   timer = setInterval(runOnce, RUN_INTERVAL_MS);
   timer.unref?.();
+  // Stale PENDING PayU QR / top-up rows are re-verified alongside the
+  // post-payment tasks above (helper/payuPendingSweep.js).
+  require("./payuPendingSweep").start(io);
 }
 
 module.exports = { start, runOnce, auditPaymentIntegrity };

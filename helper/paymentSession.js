@@ -91,9 +91,45 @@ async function cancelPendingPaymentSessions(bookingId, reason = "payment_method_
   return pendingPayments.length;
 }
 
+// A SUCCESS gateway row on a booking that is still collecting payment means
+// the customer's money already arrived but was not applied (flagged for
+// review, or a confirmation still being finished). Collecting again — by
+// cash or a fresh QR — would charge the customer twice.
+async function findReceivedPayment(bookingId) {
+  return Payment.findOne({ booking_id: bookingId, order_status: "SUCCESS" })
+    .select("_id orderId metadata")
+    .lean();
+}
+
+const RECEIVED_PAYMENT_CONFLICT = Object.freeze({
+  code: "PAYMENT_ALREADY_RECEIVED",
+  message:
+    "An online payment has already been received for this booking and is under verification. Do not collect it again; contact support if the booking does not update.",
+});
+
+// Why a pending PayU session could not be retired, as the 409 the dealer
+// app shows. Nothing changes on the booking in either case.
+function paymentSessionConflict(error) {
+  if (error?.code === "PAYMENT_ALREADY_PAID") {
+    return {
+      code: "PAYMENT_ALREADY_PAID",
+      message:
+        "The customer has already paid the current QR. Do not collect again; the payment is being verified.",
+    };
+  }
+  return {
+    code: "PAYU_CANCELLATION_UNRESOLVED",
+    message:
+      "Could not confirm with PayU that the current QR is closed, so the payment method was not changed. Check the payment status and try again.",
+  };
+}
+
 module.exports = {
   acquirePaymentOrderLock,
   releasePaymentOrderLock,
   terminatePaymentSession,
   cancelPendingPaymentSessions,
+  findReceivedPayment,
+  paymentSessionConflict,
+  RECEIVED_PAYMENT_CONFLICT,
 };

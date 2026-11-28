@@ -493,7 +493,7 @@ db.mongoose
     bookingExpiryJob.start(io);
     campaignSchedulerJob.start();
     reviewReminderJob.start();
-    paymentReconciliationJob.start();
+    paymentReconciliationJob.start(io);
     if (process.env.RSA_REQUESTS_ENABLED === "true") rsaDispatch.start(io);
     server.listen(PORT, () =>
       console.log(`Server is working on port: ${PORT}`)

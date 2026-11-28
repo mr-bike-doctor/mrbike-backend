@@ -2,6 +2,7 @@ const express = require("express")
 const router = express.Router()
 const { requireAdmin } = require("../middlewares/requireAdmin")
 const { requireBookingParticipant, requirePaymentParticipant, requireActorRole } = require("../middlewares/bookingAuth")
+const { paymentStatus } = require("../middlewares/rateLimits")
 const {
   generateUPIQRCode,
   checkPaymentStatus,
@@ -10,6 +11,7 @@ const {
   regenerateQRCode,
   cancelPayment,
   getAllQRPayments,
+  getFlaggedPayments,
 } = require("../controller/payuQRController")
 
 /**
@@ -23,7 +25,7 @@ router.post("/generate-qr", requireBookingParticipant(req => req.body.booking_id
 
 // Check payment status (Polling from Dealer App)
 // GET /bikedoctor/payu/status/:order_id
-router.get("/status/:order_id", requirePaymentParticipant(req => ({ orderId: req.params.order_id })), checkPaymentStatus)
+router.get("/status/:order_id", requirePaymentParticipant(req => ({ orderId: req.params.order_id })), paymentStatus, checkPaymentStatus)
 
 // PayU transaction callback (webhook + surl/furl). Reverse hash is verified in the handler.
 // POST /bikedoctor/payu/webhook
@@ -44,5 +46,10 @@ router.delete("/cancel/:order_id", requirePaymentParticipant(req => ({ orderId: 
 // Get all QR payments with filters
 // GET /bikedoctor/payu/payments
 router.get("/payments", requireAdmin, getAllQRPayments)
+
+// PayU payments that need manual review (amount mismatch / duplicate paid
+// attempt / paid after a method switch)
+// GET /bikedoctor/payu/flagged
+router.get("/flagged", requireAdmin, getFlaggedPayments)
 
 module.exports = router
