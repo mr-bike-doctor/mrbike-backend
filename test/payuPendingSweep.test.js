@@ -10,7 +10,7 @@ process.env.PAYU_SALT = "testsalt"
 process.env.PAYU_ENV = "test"
 
 const sweep = require("../helper/payuPendingSweep")
-const { sweepStalePayuPayments, staleFilter, STALE_AFTER_MS, RECHECK_EVERY_MS, MAX_AGE_MS, BATCH_SIZE } = sweep
+const { sweepStalePayuPayments, staleFilter, STALE_AFTER_MS, RECHECK_EVERY_MS, MAX_AGE_MS, OLD_PENDING_RECHECK_EVERY_MS, BATCH_SIZE } = sweep
 
 const query = (value) => {
   const q = { sort: () => q, limit: (n) => { q.limitValue = n; return q }, select: () => q, lean: () => q }
@@ -27,10 +27,12 @@ const run = async () => {
     assert.strictEqual(f.order_status, "PENDING")
     assert.strictEqual(f["metadata.gateway"], "PAYU")
     assert.deepStrictEqual(f.payment_type, { $in: ["UPI_QR", "WALLET_TOPUP"] })
-    assert.strictEqual(f.createdAt.$lte.getTime(), now.getTime() - STALE_AFTER_MS, "fresh rows left to the live poll")
-    assert.strictEqual(f.createdAt.$gte.getTime(), now.getTime() - MAX_AGE_MS, "bounded look-back")
-    const due = f.$or.find((clause) => clause["metadata.last_status_check"]?.$lte)
-    assert.strictEqual(due["metadata.last_status_check"].$lte.getTime(), now.getTime() - RECHECK_EVERY_MS)
+    assert.strictEqual(f.createdAt.$lte.getTime(), now.getTime() - STALE_AFTER_MS, "fresh rows left to local status reads")
+    const ageBuckets = f.$and[0].$or
+    assert.strictEqual(ageBuckets[0].$and[0].createdAt.$gt.getTime(), now.getTime() - MAX_AGE_MS)
+    assert.strictEqual(ageBuckets[1].$and[0].createdAt.$lte.getTime(), now.getTime() - MAX_AGE_MS, "older unresolved rows remain eligible")
+    assert.strictEqual(ageBuckets[0].$and[1].$or[2]["metadata.last_status_check"].$lte.getTime(), now.getTime() - RECHECK_EVERY_MS)
+    assert.strictEqual(ageBuckets[1].$and[1].$or[2]["metadata.last_status_check"].$lte.getTime(), now.getTime() - OLD_PENDING_RECHECK_EVERY_MS)
   }
 
   // ── Routing, claiming and error isolation ─────────────────────────────────
@@ -67,7 +69,7 @@ const run = async () => {
   assert.ok(calls.reconcile.every((c) => c.io === io), "socket server passed through")
   assert.deepStrictEqual(calls.verify, ["topup"], "top-ups use verifyAndRecordWalletTopup")
   assert.deepStrictEqual(calls.finalize, ["topup"], "a verified top-up is credited through finalizeWalletTopup")
-  assert.deepStrictEqual(summary, { checked: 3, paid: 2, errors: 1 }, "one failure does not stop the batch")
+  assert.deepStrictEqual(summary, { checked: 3, paid: 2, errors: 1, rateLimited: false }, "one transient failure does not stop the batch")
   for (const claim of claims) {
     assert.strictEqual(claim.filter.order_status, "PENDING", "claim re-checks the row is still pending")
     assert.strictEqual(claim.update.$set["metadata.last_status_check"], now, "claim moves the recheck clock")
@@ -80,6 +82,57 @@ const run = async () => {
     Payment.findOneAndUpdate = async () => docs.topup
     await sweepStalePayuPayments({ now, deps: { ...deps, verifyAndRecordWalletTopup: async () => ({ status: "PENDING" }) } })
     assert.deepStrictEqual(calls.finalize, [], "no credit without a verified SUCCESS")
+  }
+
+  // ── A missed webhook is recovered by bounded background reconciliation ──
+  {
+    let remoteReconciliations = 0
+    Payment.find = () => query([{ _id: "missed-webhook" }])
+    Payment.findOneAndUpdate = async () => ({ _id: "missed-webhook", orderId: "BDQ-MISSED", payment_type: "UPI_QR", order_status: "PENDING" })
+    const recovered = await sweepStalePayuPayments({
+      now,
+      deps: {
+        reconcilePayuPayment: async () => { remoteReconciliations += 1; return { state: "PAID", isPaid: true } },
+        verifyAndRecordWalletTopup: async () => ({ status: "PENDING" }),
+        finalizeWalletTopup: async () => {},
+      },
+    })
+    assert.strictEqual(remoteReconciliations, 1, "sweep reconciles a pending payment with no webhook")
+    assert.strictEqual(recovered.paid, 1)
+  }
+
+  // ── HTTP 429 interrupts the current batch and keeps remaining rows intact ─
+  {
+    const candidates = [{ _id: "limited-1" }, { _id: "limited-2" }, { _id: "limited-3" }]
+    const requests = []
+    Payment.find = () => query(candidates)
+    Payment.findOneAndUpdate = async (filter) => ({
+      _id: filter._id,
+      orderId: `ORDER-${filter._id}`,
+      payment_type: "UPI_QR",
+      order_status: "PENDING",
+    })
+    const limited = await sweepStalePayuPayments({
+      now,
+      deps: {
+        reconcilePayuPayment: async (payment) => {
+          requests.push(payment.orderId)
+          const error = new Error("PayU rate limited")
+          error.code = "PAYU_RATE_LIMITED"
+          error.status = 429
+          error.retryAfterMs = 120000
+          throw error
+        },
+        verifyAndRecordWalletTopup: async () => ({ status: "PENDING" }),
+        finalizeWalletTopup: async () => {},
+      },
+    })
+    assert.deepStrictEqual(requests, ["ORDER-limited-1"], "no further PayU request after the first 429")
+    assert.deepStrictEqual(limited, { checked: 1, paid: 0, errors: 1, rateLimited: true })
+    const previousUnboundedRequestCount = candidates.length
+    assert.strictEqual(previousUnboundedRequestCount, 3)
+    assert.strictEqual(requests.length, 1)
+    console.log(`[PAYU_CONTROLLED_COUNTS] sweep verify requests: before=${previousUnboundedRequestCount}, after=${requests.length}`)
   }
 
   // ── Switched off / unconfigured: no work at all ───────────────────────────

@@ -12,9 +12,9 @@
  *
  * Safety:
  *  - read-only towards PayU (verify_payment only; never cancels or creates);
- *  - only rows older than STALE_AFTER and younger than MAX_AGE;
- *  - each row is claimed atomically and re-checked at most every RECHECK_EVERY,
- *    so several instances never hammer PayU for the same transaction;
+ *  - rows become eligible after STALE_AFTER; recent rows are checked every
+ *    RECHECK_EVERY and older unresolved rows are checked once per day;
+ *  - each row is claimed atomically and checked at a controlled interval;
  *  - a small batch per run; skipped entirely when PayU is not configured or
  *    PAYU_PENDING_SWEEP_ENABLED=false.
  */
@@ -25,6 +25,7 @@ const MINUTE = 60 * 1000
 const STALE_AFTER_MS = 2 * MINUTE
 const RECHECK_EVERY_MS = 10 * MINUTE
 const MAX_AGE_MS = 24 * 60 * MINUTE
+const OLD_PENDING_RECHECK_EVERY_MS = 24 * 60 * MINUTE
 const BATCH_SIZE = 20
 const RUN_INTERVAL_MS = 5 * MINUTE
 const SWEPT_TYPES = ["UPI_QR", "WALLET_TOPUP"]
@@ -39,11 +40,11 @@ const defaultDeps = () => {
   return { reconcilePayuPayment, verifyAndRecordWalletTopup, finalizeWalletTopup }
 }
 
-const recheckDue = (now) => ({
+const recheckDue = (now, intervalMs = RECHECK_EVERY_MS) => ({
   $or: [
     { "metadata.last_status_check": { $exists: false } },
     { "metadata.last_status_check": null },
-    { "metadata.last_status_check": { $lte: new Date(now.getTime() - RECHECK_EVERY_MS) } },
+    { "metadata.last_status_check": { $lte: new Date(now.getTime() - intervalMs) } },
   ],
 })
 
@@ -51,11 +52,39 @@ const staleFilter = (now) => ({
   order_status: "PENDING",
   "metadata.gateway": payu.PAYU_GATEWAY,
   payment_type: { $in: SWEPT_TYPES },
-  createdAt: {
-    $gte: new Date(now.getTime() - MAX_AGE_MS),
-    $lte: new Date(now.getTime() - STALE_AFTER_MS),
-  },
-  ...recheckDue(now),
+  createdAt: { $lte: new Date(now.getTime() - STALE_AFTER_MS) },
+  $and: [
+    {
+      $or: [
+        {
+          $and: [
+            { createdAt: { $gt: new Date(now.getTime() - MAX_AGE_MS) } },
+            recheckDue(now),
+          ],
+        },
+        {
+          $and: [
+            { createdAt: { $lte: new Date(now.getTime() - MAX_AGE_MS) } },
+            recheckDue(now, OLD_PENDING_RECHECK_EVERY_MS),
+          ],
+        },
+      ],
+    },
+    {
+      $or: [
+        { "metadata.payu_verification.next_allowed_at": { $exists: false } },
+        { "metadata.payu_verification.next_allowed_at": null },
+        { "metadata.payu_verification.next_allowed_at": { $lte: now } },
+      ],
+    },
+    {
+      $or: [
+        { "metadata.payu_verification.retry_after_until": { $exists: false } },
+        { "metadata.payu_verification.retry_after_until": null },
+        { "metadata.payu_verification.retry_after_until": { $lte: now } },
+      ],
+    },
+  ],
 })
 
 async function sweepStalePayuPayments({ io = null, now = new Date(), deps } = {}) {
@@ -69,7 +98,7 @@ async function sweepStalePayuPayments({ io = null, now = new Date(), deps } = {}
     .select("_id")
     .lean()
 
-  const summary = { checked: 0, paid: 0, errors: 0 }
+  const summary = { checked: 0, paid: 0, errors: 0, rateLimited: false }
   for (const candidate of candidates) {
     // Claim: only the worker that moves last_status_check forward checks it.
     const payment = await Payment.findOneAndUpdate(
@@ -86,7 +115,7 @@ async function sweepStalePayuPayments({ io = null, now = new Date(), deps } = {}
       } else {
         const verified = await verifyAndRecordWalletTopup(payment)
         if (verified?.status === "SUCCESS") {
-          await finalizeWalletTopup(payment._id)
+          await finalizeWalletTopup(payment._id, { io })
           summary.paid += 1
         }
       }
@@ -97,6 +126,12 @@ async function sweepStalePayuPayments({ io = null, now = new Date(), deps } = {}
         type: payment.payment_type,
         message: error.message,
       })
+      if (error.code === "PAYU_RATE_LIMITED" || error.status === 429 || error.response?.status === 429) {
+        // Leave the claimed payment unresolved and stop this batch. The
+        // merchant gate prevents any other worker from retrying too early.
+        summary.rateLimited = true
+        break
+      }
     }
   }
   if (summary.checked) console.log("[PAYU_SWEEP] Stale PayU payments re-verified", summary)
@@ -129,5 +164,6 @@ module.exports = {
   STALE_AFTER_MS,
   RECHECK_EVERY_MS,
   MAX_AGE_MS,
+  OLD_PENDING_RECHECK_EVERY_MS,
   BATCH_SIZE,
 }

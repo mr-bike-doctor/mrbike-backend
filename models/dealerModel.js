@@ -140,6 +140,8 @@ const dealerModel = new mongoose.Schema(
       type: Number,
       default: 0,
     },
+    walletTopupOrderLockToken: { type: String, default: null, select: false },
+    walletTopupOrderLockUntil: { type: Date, default: null, select: false },
     formProgress: {
       currentStep: { type: Number, default: 1 },
       completedSteps: {

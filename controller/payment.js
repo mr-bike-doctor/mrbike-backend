@@ -1,4 +1,3 @@
-var crypto = require('crypto');
 const jwt_decode = require("jwt-decode");
 const { sendBookingNotification } = require("../helper/pushNotification");
 const { settleBookingWallet } = require("../helper/walletSettlement");
@@ -33,9 +32,14 @@ const {
 } = require("../services/paymentReconciliationService");
 const { finalizeWalletTopup } = require("../services/walletTopupService");
 const payu = require("../services/payuService");
+const { createHash, randomBytes } = require("crypto");
+const { verifyPayuTransaction } = require("../services/payuVerificationService");
 
 const PAYMENT_DEALER_FIELDS =
     "name shopName ownerName email shopEmail personalEmail phone personalPhone wallet";
+
+const buildWalletTopupOrderId = (dealerId, idempotencyKey) =>
+    `WTOP${createHash("sha256").update(`${dealerId}:${idempotencyKey}`).digest("hex").slice(0, 21).toUpperCase()}`;
 
 
 // Bill generation is centralized in services/invoiceService.js (single
@@ -411,42 +415,68 @@ function mapPayuMode(mode) {
     }
 }
 
-// PayU's verify_payment is the only authority before a wallet is credited.
-async function verifyAndRecordWalletTopup(payment) {
-    const details = await payu.verifyPayment(payment.orderId);
+// Wallets are credited only from this PayU verification path. The same
+// database-backed lease/cache is shared with QR verification and all workers.
+const hasVerifiedWalletTopupSuccess = (payment) =>
+    payment?.order_status === "SUCCESS" &&
+    String(payment.gateway_status || "").toUpperCase() === "SUCCESS" &&
+    Boolean(payment.verified_timestamp) &&
+    payment.metadata?.verified_via === "payu_verify_payment" &&
+    Number.isFinite(Number(payment.verified_amount)) &&
+    Number(Number(payment.verified_amount).toFixed(2)) === Number(Number(payment.orderAmount).toFixed(2));
+
+async function verifyAndRecordWalletTopup(payment, { force = false, callbackStatus = null } = {}) {
+    const verification = await verifyPayuTransaction(payment, { force, callbackStatus });
+    const details = verification.details || { status: "pending" };
+    if (verification.deferred) {
+        return { status: hasVerifiedWalletTopupSuccess(payment) ? "SUCCESS" : "PENDING", details, deferred: true };
+    }
+
     const verdict = payu.mapPayuStatus(details.status);
-    // NOT_FOUND = dealer has not submitted the checkout yet.
     let status = verdict === "NOT_FOUND" ? "PENDING" : verdict;
     const verifiedAmount = Number(details.transaction_amount ?? details.amt);
     if (status === "SUCCESS" && (!Number.isFinite(verifiedAmount) || Number(verifiedAmount.toFixed(2)) !== Number(Number(payment.orderAmount).toFixed(2)))) {
-        throw new Error("PayU wallet top-up amount mismatch");
+        const mismatch = new Error("PayU wallet top-up amount mismatch");
+        mismatch.code = "PAYU_AMOUNT_MISMATCH";
+        throw mismatch;
     }
-    // A confirmed top-up is never downgraded by a later read.
-    if (payment.order_status === "SUCCESS") status = "SUCCESS";
+    if (hasVerifiedWalletTopupSuccess(payment)) status = "SUCCESS";
 
-    payment.order_status = status;
-    payment.gateway_status = details.status || null;
-    payment.payment_method = mapPayuMode(details.mode) || payment.payment_method || null;
-    payment.transaction_id = details.mihpayid != null && details.mihpayid !== "Not Found" ? String(details.mihpayid) : payment.transaction_id;
-    payment.utr_number = details.bank_ref_num || payment.utr_number;
-    payment.verified_amount = Number.isFinite(verifiedAmount) ? verifiedAmount : payment.verified_amount;
-    payment.verified_timestamp = new Date();
-    payment.metadata = {
-        ...(payment.metadata || {}),
-        wallet_topup_verified_at: new Date(),
-        payu_status: details.status || null,
-        payu_mode: details.mode || null,
+    const fields = {
+        order_status: status,
+        gateway_status: details.status || null,
+        payment_method: mapPayuMode(details.mode) || payment.payment_method || null,
+        transaction_id: details.mihpayid != null && details.mihpayid !== "Not Found" ? String(details.mihpayid) : payment.transaction_id,
+        utr_number: details.bank_ref_num || payment.utr_number,
+        verified_amount: Number.isFinite(verifiedAmount) ? verifiedAmount : payment.verified_amount,
+        verified_timestamp: new Date(),
+        "metadata.wallet_topup_verified_at": new Date(),
+        "metadata.payu_status": details.status || null,
+        "metadata.payu_mode": details.mode || null,
+        "metadata.verified_via": "payu_verify_payment",
     };
-    await payment.save();
-    return { status, details };
+    await Payment.updateOne({ _id: payment._id }, { $set: fields });
+    Object.assign(payment, {
+        order_status: fields.order_status,
+        gateway_status: fields.gateway_status,
+        payment_method: fields.payment_method,
+        transaction_id: fields.transaction_id,
+        utr_number: fields.utr_number,
+        verified_amount: fields.verified_amount,
+        verified_timestamp: fields.verified_timestamp,
+    });
+    return { status, details, deferred: false };
 }
 
 const verifyWalletTopupStatus = async (req, res) => {
     try {
         const payment = await Payment.findOne({ orderId: req.params.orderId, dealer_id: req.dealer_id, payment_type: "WALLET_TOPUP" });
         if (!payment) return res.status(404).json({ success: false, message: "Wallet top-up order not found" });
-        const verified = await verifyAndRecordWalletTopup(payment);
-        if (verified.status === "SUCCESS") await finalizeWalletTopup(payment._id);
+        // A prior webhook may have committed SUCCESS and then failed before
+        // crediting the ledger. Recover from local state; this route never
+        // calls PayU and finalizeWalletTopup is idempotent.
+        const verifiedSuccess = hasVerifiedWalletTopupSuccess(payment);
+        if (verifiedSuccess) await finalizeWalletTopup(payment._id);
         const finalization = await Payment.findById(payment._id)
             .select("wallet_credit_state wallet_credited_at")
             .lean();
@@ -454,7 +484,8 @@ const verifyWalletTopupStatus = async (req, res) => {
             success: true,
             data: {
                 order_id: payment.orderId,
-                payment_status: verified.status,
+                payment_status: verifiedSuccess ? "SUCCESS" : payment.order_status === "SUCCESS" ? "PENDING" : payment.order_status,
+                under_verification: payment.order_status === "SUCCESS" && !verifiedSuccess,
                 wallet_credited: finalization?.wallet_credit_state === "CREDITED",
                 wallet_credit_state: finalization?.wallet_credit_state || "PENDING",
                 wallet_credited_at: finalization?.wallet_credited_at || null,
@@ -462,11 +493,13 @@ const verifyWalletTopupStatus = async (req, res) => {
         });
     } catch (error) {
         console.error("verifyWalletTopupStatus error:", error.message);
-        return res.status(502).json({ success: false, message: "Unable to verify wallet top-up with PayU" });
+        return res.status(500).json({ success: false, message: "Unable to fetch wallet top-up status" });
     }
 };
 
 const createOrderForAdd = async (req, res) => {
+    let walletLockToken = null;
+    let walletLockDealerId = null;
     try {
         let tokenData = {};
         try {
@@ -477,15 +510,25 @@ const createOrderForAdd = async (req, res) => {
 
         const { user_id: tokenUserId, user_type } = tokenData;
         const { dealer_id, amount } = req.body;
+        const suppliedIdempotencyKey = String(req.get?.("x-idempotency-key") || req.headers?.["x-idempotency-key"] || req.body?.idempotency_key || "").trim();
+
+        if (suppliedIdempotencyKey && (suppliedIdempotencyKey.length < 8 || suppliedIdempotencyKey.length > 128)) {
+            return res.status(400).json({ success: false, code: "INVALID_IDEMPOTENCY_KEY", message: "Invalid idempotency key" });
+        }
+        // Older installed apps do not send an idempotency key. Keep them
+        // compatible; the pending-order reuse below still prevents a second
+        // payable checkout for the same dealer and amount.
+        const idempotencyKey = suppliedIdempotencyKey || randomBytes(24).toString("hex");
 
         if (!dealer_id || !amount) {
             return res.status(400).json({ success: false, message: "dealer_id and amount are required" });
         }
 
-        const topupAmount = parseFloat(amount);
-        if (isNaN(topupAmount) || topupAmount < 1) {
+        const parsedAmount = Number(amount);
+        if (!Number.isFinite(parsedAmount) || parsedAmount < 1) {
             return res.status(400).json({ success: false, message: "amount must be at least ₹1" });
         }
+        const topupAmount = Number(parsedAmount.toFixed(2));
 
         // Dealer can only top up their own wallet
         if (user_type === 2 && tokenUserId !== dealer_id) {
@@ -496,51 +539,137 @@ const createOrderForAdd = async (req, res) => {
             return res.status(503).json({ success: false, message: "Online wallet top-up is not configured yet" });
         }
 
-        const dealer = await Dealer.findById(dealer_id);
+        const dealer = req.dealer || await Dealer.findById(dealer_id);
         if (!dealer) {
             return res.status(404).json({ success: false, message: "Dealer not found" });
         }
 
-        // PayU caps txnid at 25 characters.
-        const orderId = `WTOP${Date.now()}${crypto.randomBytes(3).toString("hex").toUpperCase()}`;
-        const callbackUrl = `${payu.getCallbackBaseUrl()}${TOPUP_CALLBACK_PATH}`;
-        const checkout = payu.buildCheckoutRequest({
-            txnid: orderId,
-            amount: topupAmount,
-            productinfo: "Wallet Topup",
-            customer: {
-                name: dealer.ownerName || dealer.shopName || "Dealer",
-                email: dealer.email || "dealer@mrbikedoctor.com",
-                phone: dealer.phone || "9999999999",
+        const lockNow = new Date();
+        walletLockToken = randomBytes(16).toString("hex");
+        walletLockDealerId = dealer._id;
+        const lockedDealer = await Dealer.findOneAndUpdate(
+            {
+                _id: dealer._id,
+                $or: [
+                    { walletTopupOrderLockUntil: null },
+                    { walletTopupOrderLockUntil: { $exists: false } },
+                    { walletTopupOrderLockUntil: { $lte: lockNow } },
+                ],
             },
-            udf1: dealer._id.toString(),
-            surl: callbackUrl,
-            furl: callbackUrl,
-        });
+            { $set: { walletTopupOrderLockToken: walletLockToken, walletTopupOrderLockUntil: new Date(lockNow.getTime() + 60000) } },
+            { new: true },
+        );
+        if (!lockedDealer) {
+            walletLockToken = null;
+            walletLockDealerId = null;
+            return res.status(409).json({ success: false, code: "WALLET_TOPUP_IN_PROGRESS", message: "A wallet checkout is already being created. Check the open checkout before trying again." });
+        }
 
-        await Payment.create({
-            orderId,
+        // Serialize distinct device retries too, then reuse any unresolved
+        // wallet checkout for this dealer instead of opening another payable.
+        const pending = await Payment.findOne({
             dealer_id: dealer._id,
-            orderAmount: topupAmount,
             payment_type: "WALLET_TOPUP",
-            order_currency: "INR",
             order_status: "PENDING",
-            order_token: "payu_checkout",
-            payment_by: "dealer",
-            metadata: {
-                gateway: payu.PAYU_GATEWAY,
-                initiated_by: tokenUserId,
-                created_at: new Date(),
-            },
-        });
+            "metadata.gateway": payu.PAYU_GATEWAY,
+        }).sort({ createdAt: -1 });
+        if (pending && Number(Number(pending.orderAmount).toFixed(2)) !== topupAmount) {
+            return res.status(409).json({ success: false, code: "WALLET_TOPUP_PENDING", order_id: pending.orderId, message: "A wallet checkout is still pending. Check its status before starting a different amount." });
+        }
+
+        // PayU caps txnid at 25 characters; a retry with the same key maps to
+        // the same transaction id and Payment.orderId's unique index.
+        const orderId = pending?.orderId || buildWalletTopupOrderId(dealer._id, idempotencyKey);
+        let existing = pending || await Payment.findOne({ orderId });
+        if (existing) {
+            if (String(existing.dealer_id) !== String(dealer._id) || Number(existing.orderAmount.toFixed(2)) !== topupAmount) {
+                return res.status(409).json({ success: false, code: "IDEMPOTENCY_KEY_REUSED", message: "This deposit request was already used with different details" });
+            }
+            if (existing.order_status !== "PENDING") {
+                return res.status(409).json({
+                    success: false,
+                    code: "PAYMENT_REQUEST_ALREADY_PROCESSED",
+                    order_id: existing.orderId,
+                    payment_status: existing.order_status,
+                    message: "This deposit request has already been processed",
+                });
+            }
+        }
+        const reused = Boolean(existing);
+        const callbackUrl = `${payu.getCallbackBaseUrl()}${TOPUP_CALLBACK_PATH}`;
+        let checkout = existing?.metadata?.payu_checkout_fields && existing?.metadata?.payu_checkout_action
+            ? { action: existing.metadata.payu_checkout_action, fields: existing.metadata.payu_checkout_fields }
+            : null;
+
+        if (!checkout) {
+            checkout = payu.buildCheckoutRequest({
+                txnid: orderId,
+                amount: topupAmount,
+                productinfo: "Wallet Topup",
+                customer: {
+                    name: dealer.ownerName || dealer.shopName || "Dealer",
+                    email: dealer.email || "dealer@mrbikedoctor.com",
+                    phone: dealer.phone || "9999999999",
+                },
+                udf1: dealer._id.toString(),
+                surl: callbackUrl,
+                furl: callbackUrl,
+            });
+        }
+
+        if (!existing) {
+            try {
+                existing = await Payment.create({
+                    orderId,
+                    dealer_id: dealer._id,
+                    orderAmount: topupAmount,
+                    payment_type: "WALLET_TOPUP",
+                    order_currency: "INR",
+                    order_status: "PENDING",
+                    order_token: "payu_checkout",
+                    payment_by: "dealer",
+                    metadata: {
+                        gateway: payu.PAYU_GATEWAY,
+                        initiated_by: tokenUserId,
+                        created_at: new Date(),
+                        idempotency_key: idempotencyKey,
+                    },
+                });
+            } catch (createError) {
+                if (createError?.code !== 11000) throw createError;
+                existing = await Payment.findOne({ orderId });
+                if (!existing || String(existing.dealer_id) !== String(dealer._id) || Number(existing.orderAmount.toFixed(2)) !== topupAmount || existing.order_status !== "PENDING") {
+                    return res.status(409).json({ success: false, code: "PAYMENT_REQUEST_ALREADY_PROCESSED", message: "This deposit request has already been processed" });
+                }
+            }
+        }
+
+        // Persist the exact signed form. A retry with the same idempotency
+        // key returns the same PayU checkout fields for this payment attempt.
+        if (!existing?.metadata?.payu_checkout_fields) {
+            await Payment.updateOne(
+                { _id: existing._id, order_status: "PENDING" },
+                { $set: {
+                    "metadata.payu_checkout_action": checkout.action,
+                    "metadata.payu_checkout_fields": checkout.fields,
+                    "metadata.payu_checkout_callback_url": callbackUrl,
+                } },
+            );
+        } else {
+            checkout = {
+                action: existing.metadata.payu_checkout_action,
+                fields: existing.metadata.payu_checkout_fields,
+            };
+        }
 
         return res.status(200).json({
             success: true,
             order_id: orderId,
             gateway: payu.PAYU_GATEWAY,
+            reused,
             // The app POSTs these fields to `action` inside a WebView and
             // closes it once PayU redirects to `callback_url`.
-            checkout: { ...checkout, callback_url: callbackUrl },
+            checkout: { ...checkout, callback_url: existing?.metadata?.payu_checkout_callback_url || callbackUrl },
         });
 
     } catch (error) {
@@ -549,7 +678,14 @@ const createOrderForAdd = async (req, res) => {
             success: false,
             message: "Failed to create wallet top-up order",
         });
+    } finally {
+        if (walletLockToken && walletLockDealerId) {
+            await Dealer.updateOne(
+                { _id: walletLockDealerId, walletTopupOrderLockToken: walletLockToken },
+                { $unset: { walletTopupOrderLockToken: 1, walletTopupOrderLockUntil: 1 } },
+            ).catch((error) => console.error("wallet top-up order lock release failed:", error.message));
+        }
     }
 };
 
-module.exports = { getBillByBookingId, getAllBills, getUserBillsSimple, getUserBillDetails, getAllPayments, getPaymentById, generateBill, createOrderForAdd, verifyWalletTopupStatus, verifyAndRecordWalletTopup, mapPayuMode };
+module.exports = { getBillByBookingId, getAllBills, getUserBillsSimple, getUserBillDetails, getAllPayments, getPaymentById, generateBill, createOrderForAdd, verifyWalletTopupStatus, verifyAndRecordWalletTopup, mapPayuMode, buildWalletTopupOrderId };

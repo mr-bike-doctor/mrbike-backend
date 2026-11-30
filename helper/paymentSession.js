@@ -2,6 +2,7 @@ const Payment = require("../models/Payment");
 const Booking = require("../models/Booking");
 const crypto = require("crypto");
 const payu = require("../services/payuService");
+const { verifyPayuTransaction } = require("../services/payuVerificationService");
 
 const ORDER_LOCK_MS = 60 * 1000;
 
@@ -50,7 +51,17 @@ async function releasePaymentOrderLock(bookingId, token) {
 async function terminatePaymentSession(payment) {
   if (payment?.metadata?.gateway !== payu.PAYU_GATEWAY || !payment.orderId) return;
   try {
-    await payu.cancelQr(payment.orderId);
+    await payu.cancelQr(payment.orderId, {
+      verify: async () => {
+        const result = await verifyPayuTransaction(payment, { force: true });
+        if (result.deferred) {
+          const error = new Error("PayU verification is throttled; the old QR was not retired locally");
+          error.code = "PAYU_VERIFY_DEFERRED";
+          throw error;
+        }
+        return result.details;
+      },
+    });
   } catch (error) {
     if (error.code === "PAYU_ALREADY_PAID") error.code = "PAYMENT_ALREADY_PAID";
     throw error;

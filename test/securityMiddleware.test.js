@@ -1,6 +1,6 @@
 const assert = require("assert");
 const validateRequest = require("../middlewares/requestValidation");
-const { selectLimiter, limiters, paymentStatus } = require("../middlewares/rateLimits");
+const { selectLimiter, limiters, paymentStatus, paymentWrite, paymentWebhook } = require("../middlewares/rateLimits");
 
 function validate({ url = "/test", method = "GET", body = {}, query = {}, params = {} }) {
   let result = { next: false };
@@ -32,21 +32,24 @@ assert.strictEqual(selectLimiter({ path: "/bikedoctor/payment/initiate" }), limi
 assert.strictEqual(selectLimiter({ path: "/bikedoctor/payu/status/BDQ123", method: "GET" }), null);
 assert.strictEqual(selectLimiter({ path: "/bikedoctor/cashfree/status/BDQ123", method: "GET" }), null);
 assert.strictEqual(selectLimiter({ path: "/bikedoctor/payu/status/BDQ123", method: "POST" }), limiters.payment);
-assert.strictEqual(selectLimiter({ path: "/bikedoctor/payu/generate-qr", method: "POST" }), limiters.payment);
-assert.strictEqual(selectLimiter({ path: "/bikedoctor/payu/cancel/BDQ123", method: "DELETE" }), limiters.payment);
+assert.strictEqual(selectLimiter({ path: "/bikedoctor/payu/generate-qr", method: "POST" }), null);
+assert.strictEqual(selectLimiter({ path: "/bikedoctor/payu/cancel/BDQ123", method: "DELETE" }), null);
+assert.strictEqual(selectLimiter({ path: "/bikedoctor/payment/createOrderForAdd", method: "POST" }), null);
+assert.strictEqual(selectLimiter({ path: "/bikedoctor/payment/wallet-topups/WTOP123/status", method: "GET" }), null);
+assert.strictEqual(selectLimiter({ path: "/bikedoctor/payu/webhook", method: "POST" }), null);
 assert.strictEqual(selectLimiter({ path: "/bikedoctor/customers/getReferralSummary" }), limiters.referral);
 assert.strictEqual(selectLimiter({ path: "/bikedoctor/ticket/create/abc" }), limiters.support);
 
-// Behaviour: a dealer polling one QR every 4s for a full 15-minute window
-// (225 reads) plus a few manual "Check Status" taps stays under the status
-// budget, while the shared payment budget would have cut it off at 61.
+// Behaviour: payment status and initiation budgets are isolated per
+// authenticated actor so shared shop/office IPs do not merge dealer traffic.
 (async () => {
-  const hit = (limiter, ip, actor) =>
+  const hit = (limiter, ip, actor, dealerId) =>
     new Promise((resolve) => {
-      const req = { ip, auth: actor, method: "GET", path: "/bikedoctor/payu/status/BDQ123", app: { get: () => 1 }, headers: {} };
+      const req = { ip, auth: actor, dealer_id: dealerId, method: "GET", path: "/bikedoctor/payu/status/BDQ123", app: { get: () => 1 }, headers: {} };
       const res = {
         statusCode: 200,
         setHeader() {},
+        set() { return this; },
         getHeader() {},
         status(code) { this.statusCode = code; return this; },
         json() { resolve(this.statusCode); return this; },
@@ -67,11 +70,13 @@ assert.strictEqual(selectLimiter({ path: "/bikedoctor/ticket/create/abc" }), lim
   }
   assert.strictEqual(await hit(paymentStatus, "10.0.0.1", { role: "dealer", id: "dealer-1" }), 429,
     "the same dealer is throttled after its own budget");
-  let blockedAt = null;
-  for (let i = 1; i <= 61 && blockedAt === null; i += 1) {
-    if ((await hit(limiters.payment, "10.0.0.2")) === 429) blockedAt = i;
+  for (let i = 1; i <= 60; i += 1) {
+    assert.strictEqual(await hit(paymentWrite, "10.0.0.2", null, "dealer-1"), 200, `dealer payment write ${i} allowed`);
   }
-  assert.strictEqual(blockedAt, 61, "QR initiation remains on the stricter payment budget");
+  assert.strictEqual(await hit(paymentWrite, "10.0.0.2", null, "dealer-2"), 200,
+    "another dealer behind the same IP has an independent payment-write budget");
+  assert.strictEqual(await hit(paymentWrite, "10.0.0.2", null, "dealer-1"), 429,
+    "payment writes are still bounded per dealer");
 
   console.log("Security middleware tests passed");
 })().catch((error) => {

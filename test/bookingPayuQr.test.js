@@ -7,6 +7,12 @@ const crypto = require("crypto")
 const axios = require("axios")
 const Payment = require("../models/Payment")
 const Booking = require("../models/Booking")
+const payuRequestGate = require("../services/payuMerchantRequestGate")
+
+// Direct PayU HTTP is mocked below. The distributed gate is tested separately.
+payuRequestGate.acquirePayuRequestSlot = async () => {}
+payuRequestGate.notePayuRateLimit = async (retryMs) => retryMs
+payuRequestGate.notePayuRequestSuccess = async () => {}
 
 process.env.PAYU_KEY = "testkey"
 process.env.PAYU_SALT = "testsalt"
@@ -93,8 +99,8 @@ const run = async () => {
     postHandler = async () => ({ data: { result: null, status: "failed", error: "E308", message: "  pgMerchantId should not be empty. But, received value  " } })
     await assert.rejects(
       payu.createDynamicQr({ txnid: "T4", amount: 499, bookingId: "b1", customer: {} }),
-      (error) => error.code === "PAYU_DBQR_NOT_ENABLED" && /activate DBQR/.test(error.message) && /E308/.test(error.message),
-      "E308 explains that DBQR must be activated for the test merchant",
+      (error) => error.code === "PAYU_DBQR_NOT_ENABLED" && /activate DBQR/.test(error.message) && /E308/.test(error.message) && !/test merchant|switch to production/i.test(error.message),
+      "E308 tells the operator to activate DBQR for the configured merchant account",
     )
   }
 

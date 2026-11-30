@@ -9,6 +9,11 @@
 const assert = require("assert")
 const path = require("path")
 const axios = require("axios")
+const payuRequestGate = require("../services/payuMerchantRequestGate")
+
+payuRequestGate.acquirePayuRequestSlot = async () => {}
+payuRequestGate.notePayuRateLimit = async (retryMs) => retryMs
+payuRequestGate.notePayuRequestSuccess = async () => {}
 
 process.env.PAYU_KEY = "testkey"
 process.env.PAYU_SALT = "testsalt"
@@ -33,6 +38,11 @@ stubModule("services/invoiceService.js", {
 })
 stubModule("helper/walletSettlement.js", { settleBookingWallet: async () => null })
 stubModule("helper/pushNotification.js", { Notification: {}, sendBookingNotification: async () => {} })
+stubModule("services/payuMerchantRequestGate.js", {
+  acquirePayuRequestSlot: async () => {},
+  notePayuRateLimit: async () => 0,
+  notePayuRequestSuccess: async () => {},
+})
 
 let posts = []
 let postHandler = () => Promise.reject(new Error("unstubbed PayU call"))
@@ -97,12 +107,44 @@ let pendingRows = []
 Booking.findById = () => query(() => currentBooking)
 Payment.findOne = (filter) => query(() => (filter.order_status === "SUCCESS" ? successRow : null))
 Payment.find = () => query(() => pendingRows)
+Payment.findById = async () => pendingRows[0] || null
+Payment.findOneAndUpdate = async (filter, update) => {
+  const payment = pendingRows.find((row) => String(row._id) === String(filter?._id))
+  if (!payment) return null
+  const lockToken = update?.$set?.["metadata.payu_verification.lock_token"]
+  if (!lockToken && filter?.order_status?.$ne !== "SUCCESS") return null
+  for (const [key, value] of Object.entries(update?.$set || {})) {
+    const parts = key.split(".")
+    let target = payment
+    for (const part of parts.slice(0, -1)) target = target[part] ||= {}
+    target[parts[parts.length - 1]] = value
+  }
+  return payment
+}
+Payment.updateOne = async (filter, update) => {
+  const payment = pendingRows.find((row) => String(row._id) === String(filter?._id))
+  if (!payment) return {}
+  for (const [key, value] of Object.entries(update?.$set || {})) {
+    const parts = key.split(".")
+    let target = payment
+    for (const part of parts.slice(0, -1)) target = target[part] ||= {}
+    target[parts[parts.length - 1]] = value
+  }
+  for (const key of Object.keys(update?.$unset || {})) {
+    const parts = key.split(".")
+    let target = payment
+    for (const part of parts.slice(0, -1)) target = target?.[part]
+    if (target) delete target[parts[parts.length - 1]]
+  }
+  return {}
+}
+Booking.findOneAndUpdate = async () => null
 Vendor.findById = () => query(null)
 Customer.findById = () => query(null)
 
 const verifyResponse = (txnid, row) => ({ data: { status: 1, transaction_details: { [txnid]: row } } })
 const pendingPayuRow = () => ({
-  _id: "p-pending",
+  _id: "64b7f0c2a1b2c3d4e5f60004",
   orderId: "BDQPENDING",
   booking_id: BOOKING,
   order_status: "PENDING",

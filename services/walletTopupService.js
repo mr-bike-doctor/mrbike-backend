@@ -154,20 +154,32 @@ async function finalizeWithoutTransaction(paymentId) {
   }
 }
 
-async function finalizeWalletTopup(paymentId) {
+async function finalizeWalletTopup(paymentId, { io = null } = {}) {
   const session = await mongoose.startSession();
+  let result;
   try {
-    let result;
     await session.withTransaction(async () => {
       result = await finalizeInTransaction(paymentId, session);
     });
-    return result;
   } catch (error) {
     if (!transactionsUnsupported(error)) throw error;
-    return finalizeWithoutTransaction(paymentId);
+    result = await finalizeWithoutTransaction(paymentId);
   } finally {
     await session.endSession();
   }
+  if (result?.credited && io) {
+    const payment = await Payment.findById(paymentId).select("dealer_id orderId orderAmount transaction_id wallet_credited_at").lean();
+    if (payment?.dealer_id) {
+      io.to(`dealer:${payment.dealer_id}`).emit("wallet:topup:verified", {
+        orderId: payment.orderId,
+        amount: payment.orderAmount,
+        transactionId: payment.transaction_id || null,
+        verifiedAt: payment.wallet_credited_at || new Date(),
+        walletCredited: true,
+      });
+    }
+  }
+  return result;
 }
 
 module.exports = { TOPUP_TYPE, finalizeWalletTopup, finalizeInTransaction, finalizeWithoutTransaction, round2 };

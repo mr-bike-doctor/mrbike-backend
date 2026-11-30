@@ -23,6 +23,12 @@ const stubModule = (relative, exports) => {
 }
 stubModule("helper/pushNotification.js", { Notification: {}, sendBookingNotification: async () => {} })
 stubModule("helper/walletSettlement.js", { settleBookingWallet: async () => null })
+stubModule("helper/paymentSession.js", {
+  acquirePaymentOrderLock: async () => "test-lock",
+  releasePaymentOrderLock: async () => {},
+  cancelPendingPaymentSessions: async () => 0,
+  terminatePaymentSession: async () => {},
+})
 
 let posts = []
 let postHandler = () => Promise.reject(new Error("unstubbed PayU call"))
@@ -35,6 +41,17 @@ axios.post = async (url, body) => {
 const Booking = require("../models/Booking")
 const Payment = require("../models/Payment")
 const payu = require("../services/payuService")
+const verificationService = require("../services/payuVerificationService")
+// Keep this controller test independent of the distributed Mongo lease. The
+// mocked PayU detail row below remains its authoritative verification input.
+payu.verifyPayment = async (txnid) => {
+  const response = await axios.post("mock-payu-verify", new URLSearchParams({ var1: txnid }).toString())
+  return response.data.transaction_details[txnid]
+}
+verificationService.verifyPayuTransaction = async (payment) => ({
+  details: await payu.verifyPayment(payment.orderId),
+  deferred: false,
+})
 const {
   generateUPIQRCode,
   checkPaymentStatus,
@@ -61,6 +78,7 @@ const res = () => ({
   statusCode: 200,
   body: null,
   status(code) { this.statusCode = code; return this },
+  set(name, value) { (this.headers ||= {})[name] = value; return this },
   json(body) { this.body = body; return this },
 })
 const verifyResponse = (txnid, row) => ({ data: { status: 1, transaction_details: { [txnid]: row } } })
@@ -94,8 +112,44 @@ Payment.findOne = (filter) =>
     return Object.values(rows).find((row) => row.order_status === filter.order_status) || null
   })
 Payment.findById = (id) => query(() => Object.values(rows).find((row) => row._id === id) || null)
-Payment.findOneAndUpdate = async () => null // row already SUCCESS / claim lost
-Payment.updateOne = async () => ({})
+Payment.findOneAndUpdate = async (_filter, update) => {
+  const current = Object.values(rows).find((payment) => payment._id === _filter?._id)
+  if (!current) return null
+  const token = update?.$set?.["metadata.payu_verification.lock_token"]
+  if (token) {
+    current.metadata.payu_verification ||= {}
+    current.metadata.payu_verification.lock_token = token
+    current.metadata.payu_verification.lock_until = update.$set["metadata.payu_verification.lock_until"]
+    return current
+  }
+  if (_filter?.order_status?.$ne === "SUCCESS" && current.order_status !== "SUCCESS") {
+    for (const [key, value] of Object.entries(update?.$set || {})) {
+      const parts = key.split(".")
+      let target = current
+      for (const part of parts.slice(0, -1)) target = target[part] ||= {}
+      target[parts[parts.length - 1]] = value
+    }
+    return current
+  }
+  return null
+}
+Payment.updateOne = async (filter, update) => {
+  const current = Object.values(rows).find((payment) => payment._id === filter?._id)
+  if (!current) return {}
+  for (const [key, value] of Object.entries(update?.$set || {})) {
+    const parts = key.split(".")
+    let target = current
+    for (const part of parts.slice(0, -1)) target = target[part] ||= {}
+    target[parts[parts.length - 1]] = value
+  }
+  for (const key of Object.keys(update?.$unset || {})) {
+    const parts = key.split(".")
+    let target = current
+    for (const part of parts.slice(0, -1)) target = target?.[part]
+    if (target) delete target[parts[parts.length - 1]]
+  }
+  return {}
+}
 
 const row = (overrides = {}) => ({
   _id: "p1",
@@ -134,6 +188,30 @@ const run = async () => {
     assert.strictEqual(r.body.data.is_paid, true)
     assert.strictEqual(bookingAdvances, 1, "booking advance re-attempted (idempotent claim)")
   }
+  // ── generate-qr preserves an upstream PayU HTTP 429 ───────────────────────
+  {
+    rows = {}
+    const originalCreate = Payment.create
+    const originalCreateQr = payu.createDynamicQr
+    const originalCancelQr = payu.cancelQr
+    Payment.create = async (values) => ({ ...values, _id: "generated-payu-qr", save: async () => {} })
+    payu.createDynamicQr = async () => {
+      const error = new Error("PayU could not create the UPI QR: Too many requests")
+      error.code = "PAYU_RATE_LIMITED"
+      error.status = 429
+      error.retryAfterMs = 75000
+      throw error
+    }
+    payu.cancelQr = async () => {}
+    const limited = res()
+    await generateUPIQRCode(generateReq(), limited)
+    assert.strictEqual(limited.statusCode, 429, "upstream rate limit is not hidden as a generic server error")
+    assert.strictEqual(limited.body.code, "PAYU_RATE_LIMITED")
+    assert.strictEqual(limited.headers["Retry-After"], "75")
+    Payment.create = originalCreate
+    payu.createDynamicQr = originalCreateQr
+    payu.cancelQr = originalCancelQr
+  }
   // ── generate-qr: unflagged SUCCESS but PayU unreachable → still 409 ───────
   {
     rows = { T1: row({ order_status: "SUCCESS", metadata: { gateway: "PAYU" } }) }
@@ -143,23 +221,26 @@ const run = async () => {
     assert.strictEqual(r.statusCode, 409, "never a fresh QR over received money")
     assert.strictEqual(r.body.code, "PAYMENT_UNDER_VERIFICATION")
   }
-  // ── generate-qr: live PENDING QR that PayU says paid with wrong amount ────
+  // ── generate-qr reuses a live attempt without contacting PayU ────────────
   {
     rows = { T1: row() }
-    amountDue = 599
-    postHandler = async () => verifyResponse("T1", { status: "success", amt: "499.00", transaction_amount: "499.00" })
+    amountDue = 499
+    const before = posts.length
     const r = res()
     await generateUPIQRCode(generateReq(), r)
-    assert.strictEqual(r.statusCode, 409)
-    assert.strictEqual(r.body.code, "PAYMENT_UNDER_VERIFICATION")
-    amountDue = 499
+    assert.strictEqual(r.statusCode, 200)
+    assert.strictEqual(r.body.data.reused, true)
+    const repeated = res()
+    await generateUPIQRCode(generateReq(), repeated)
+    assert.strictEqual(repeated.statusCode, 200)
+    assert.strictEqual(repeated.body.data.reused, true)
+    assert.strictEqual(posts.length, before, "reopening or repeating the create request reuses the DBQR without contacting PayU")
   }
 
   // ── status poll exposes under_verification ────────────────────────────────
   {
-    rows = { T1: row() }
+    rows = { T1: row({ metadata: { gateway: "PAYU", amount_mismatch: true } }) }
     amountDue = 599
-    postHandler = async () => verifyResponse("T1", { status: "success", amt: "499.00", transaction_amount: "499.00" })
     const r = res()
     await checkPaymentStatus({ params: { order_id: "T1" }, app: { get: () => null } }, r)
     assert.strictEqual(r.body.data.order_status, "PAID")
@@ -167,12 +248,24 @@ const run = async () => {
     assert.strictEqual(r.body.data.under_verification, true)
     amountDue = 499
 
+    rows = { T1: row({ order_status: "SUCCESS" }) }
+    const unverifiedSuccess = res()
+    await checkPaymentStatus({ params: { order_id: "T1" }, app: { get: () => null } }, unverifiedSuccess)
+    assert.strictEqual(unverifiedSuccess.body.data.order_status, "ACTIVE", "a SUCCESS row without PayU verification proof is never reported as paid")
+    assert.strictEqual(unverifiedSuccess.body.data.is_paid, false)
+    assert.strictEqual(unverifiedSuccess.body.data.under_verification, true)
+
     rows = { T1: row() }
     postHandler = async () => verifyResponse("T1", { status: "pending" })
     const pending = res()
     await checkPaymentStatus({ params: { order_id: "T1" }, app: { get: () => null } }, pending)
     assert.strictEqual(pending.body.data.order_status, "ACTIVE")
     assert.strictEqual(pending.body.data.under_verification, false)
+    const verifiesAfterFirstPoll = posts.length
+    const repeated = res()
+    await checkPaymentStatus({ params: { order_id: "T1" }, app: { get: () => null } }, repeated)
+    assert.strictEqual(repeated.body.data.order_status, "ACTIVE")
+    assert.strictEqual(posts.length, verifiesAfterFirstPoll, "status reads never call PayU verify_payment")
   }
 
   // ── webhook: no global broadcast ──────────────────────────────────────────

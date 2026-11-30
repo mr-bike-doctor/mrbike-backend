@@ -12,6 +12,7 @@ const {
   terminatePaymentSession,
 } = require("../helper/paymentSession")
 const payu = require("../services/payuService")
+const { verifyPayuTransaction } = require("../services/payuVerificationService")
 const { PAYU_GATEWAY, PAYU_RESOURCE_DBQR } = payu
 const {
   enqueuePaymentReconciliation,
@@ -45,13 +46,36 @@ const reviewFlagsOf = (payment) => REVIEW_FLAGS.filter((flag) => payment?.metada
 
 const UNDER_VERIFICATION_MESSAGE =
   "Payment already received for this booking and is under verification. Do not collect it again."
+const retryAfterSeconds = (error) => Math.max(1, Math.ceil((Number(error?.retryAfterMs) || 60000) / 1000))
+
+const paymentNeedsReview = (payment) => reviewFlagsOf(payment).length > 0
+
+// A stored SUCCESS is safe to expose only when it was written from an
+// authoritative PayU verify_payment result and the verified amount matches
+// the amount requested. Webhook fields alone are never payment proof.
+const hasVerifiedPayuSuccess = (payment) =>
+  payment?.order_status === "SUCCESS" &&
+  String(payment.gateway_status || "").toUpperCase() === "SUCCESS" &&
+  payment.verified_timestamp &&
+  payment.metadata?.verified_via === "payu_verify_payment" &&
+  amountMatches(payment.orderAmount, payment.verified_amount) &&
+  payment.metadata?.amount_mismatch !== true
+
+const emitDealerPaymentUpdate = (io, payment, details) => {
+  if (!io || !payment?.dealer_id) return
+  io.to(`dealer:${payment.dealer_id}`).emit("payment:updated", {
+    bookingId: String(payment.booking_id),
+    orderId: String(payment.orderId),
+    ...details,
+  })
+}
 
 // Advance a booking to ready_for_delivery once its QR payment is confirmed
 // SUCCESS — mirrors confirmCashReceived so both payment methods land in the
 // same place: invoice generated, wallet settled, delivery OTP issued.
 //
 // The atomic update is deliberately the first state-changing operation. A
-// status poll and a webhook can arrive together; only the caller that claims
+// webhook and reconciliation sweep can arrive together; only the caller that claims
 // payment_verified:false may issue an OTP, invoice, or wallet settlement.
 const advanceBookingAfterOnlinePayment = async (payment, io) => {
   const freshOtp = genDeliveryOtp()
@@ -80,6 +104,25 @@ const advanceBookingAfterOnlinePayment = async (payment, io) => {
   if (!currentBooking) {
     console.log(`[PAYU_QR] Booking ${payment.booking_id} was already finalized or its payment method changed; skipping duplicate confirmation.`)
     return false
+  }
+
+  // Tell the owning dealer as soon as the authoritative verification and
+  // atomic booking transition have completed. Invoice/ledger/FCM work can
+  // continue without making the QR screen wait on another PayU poll.
+  emitDealerPaymentUpdate(io, payment, { status: "PAID", is_paid: true, under_verification: false })
+  if (io) {
+    io.to(`booking:${currentBooking._id}`).emit("booking:payment:verified", {
+      bookingId: String(currentBooking._id),
+      amount: payment.verified_amount,
+      verified_at: payment.verified_timestamp,
+      status: "ready_for_delivery",
+      payment_status: "SUCCESS",
+    })
+    io.to(`booking:${currentBooking._id}`).emit("booking:ready_for_delivery", {
+      bookingId: String(currentBooking._id),
+      status: "ready_for_delivery",
+      payment_status: "SUCCESS",
+    })
   }
 
   await enqueuePaymentReconciliation(payment)
@@ -132,18 +175,12 @@ const advanceBookingAfterOnlinePayment = async (payment, io) => {
     console.error("[PAYU_QR] User FCM error:", notifyErr.message)
   }
 
-  if (io) {
-    io.to(`user:${currentBooking.user_id}`).emit("booking:ready_for_delivery", {
-      bookingId: currentBooking._id,
-      status: "ready_for_delivery",
-    })
-  }
   return true
 }
 
 /**
- * Server-side verdict on one PayU DBQR attempt, shared by the status poll,
- * the webhook and generate-qr. PayU's verify_payment API is the only source
+ * Server-side verdict on one PayU DBQR attempt, shared by valid webhooks and
+ * controlled reconciliation. PayU's verify_payment API is the only source
  * of truth; nothing a client or a webhook body says is trusted.
  *
  * Returns { state, isPaid } where state is one of
@@ -159,8 +196,26 @@ const advanceBookingAfterOnlinePayment = async (payment, io) => {
  * cancelPendingPaymentSessions, which cancels at PayU first and refuses if
  * it turns out to be paid.
  */
-const reconcilePayuPayment = async (payment, io) => {
-  const details = await payu.verifyPayment(payment.orderId)
+const reconcilePayuPayment = async (payment, io, { force = false, callbackStatus = null } = {}) => {
+  // A verified SUCCESS is sufficient to recover booking-side work after a
+  // crash. Reapplying the local idempotent transition does not need PayU.
+  if (hasVerifiedPayuSuccess(payment)) {
+    const flagged = reviewFlagsOf(payment).length > 0
+    if (!flagged) await advanceBookingAfterOnlinePayment(payment, io)
+    return { state: "PAID", isPaid: !flagged }
+  }
+
+  const verification = await verifyPayuTransaction(payment, { force, callbackStatus })
+  const details = verification.details || { status: "pending" }
+  if (verification.deferred) {
+    const state = payment.order_status === "SUCCESS" ? "PAID" : isExpired(payment) ? "EXPIRED" : "PENDING"
+    const verified = hasVerifiedPayuSuccess(payment)
+    return {
+      state: state === "PAID" && !verified ? "PENDING" : state,
+      isPaid: verified && reviewFlagsOf(payment).length === 0,
+      deferred: true,
+    }
+  }
   const verdict = payu.mapPayuStatus(details.status)
   const now = new Date()
   const baseMeta = {
@@ -215,6 +270,7 @@ const reconcilePayuPayment = async (payment, io) => {
         { _id: payment._id },
         { $set: { ...baseMeta, "metadata.duplicate_paid_attempt": true, "metadata.verified_amount": paidAmount } },
       )
+      emitDealerPaymentUpdate(io, payment, { status: "PAID", is_paid: false, under_verification: true })
       return { state: "PAID", isPaid: false }
     }
     const current = claimed || (await Payment.findById(payment._id))
@@ -223,12 +279,14 @@ const reconcilePayuPayment = async (payment, io) => {
       console.warn(
         `[PAYU_QR] ${payment.orderId} was PAID after being retired — flagged for manual reconciliation, booking not auto-advanced.`,
       )
+      emitDealerPaymentUpdate(io, payment, { status: "PAID", is_paid: false, under_verification: true })
       return { state: "PAID", isPaid: false }
     }
     if (!amountVerified || current?.metadata?.amount_mismatch === true) {
       console.error(
         `[PAYU_QR] Amount mismatch on ${payment.orderId} (booking ${payment.booking_id}): order ₹${payment.orderAmount}, due ₹${booking?.amountDue}, paid ₹${paidAmount} — booking NOT advanced.`,
       )
+      emitDealerPaymentUpdate(io, payment, { status: "PAID", is_paid: false, under_verification: true })
       return { state: "PAID", isPaid: false }
     }
 
@@ -332,8 +390,25 @@ const createPayuAttempt = async ({ booking, bookingId, amount, customer, clientI
     // Close whatever may exist remotely. Only once PayU confirms nothing is
     // payable may the row leave PENDING; otherwise it stays PENDING and the
     // next generate-qr retries the cancellation first.
+    if (error?.status === 429 || error?.response?.status === 429 || error?.code === "PAYU_RATE_LIMITED") {
+      await Payment.updateOne(
+        { _id: payment._id, order_status: "PENDING" },
+        { $set: { "metadata.payu_creation_rate_limited_at": new Date(), "metadata.payu_retry_after_ms": Number(error.retryAfterMs) || 60000 } },
+      )
+      throw error
+    }
     try {
-      await payu.cancelQr(txnid)
+      await payu.cancelQr(txnid, {
+        verify: async () => {
+          const result = await verifyPayuTransaction(payment, { force: true });
+          if (result.deferred) {
+            const deferred = new Error("PayU verification is throttled; the incomplete attempt remains pending");
+            deferred.code = "PAYU_VERIFY_DEFERRED";
+            throw deferred;
+          }
+          return result.details;
+        },
+      })
       await Payment.updateOne(
         { _id: payment._id, order_status: "PENDING" },
         {
@@ -452,33 +527,7 @@ const generateUPIQRCode = async (req, res) => {
     // while the customer might be scanning it.
     const pending = await Payment.findOne({ booking_id, order_status: "PENDING" })
     if (pending && isPayuQr(pending)) {
-      let verdict
-      try {
-        verdict = await reconcilePayuPayment(pending, req.app.get("io"))
-      } catch (verifyError) {
-        console.error("[PAYU_QR] Could not verify the existing attempt", {
-          orderId: pending.orderId,
-          message: verifyError.message,
-        })
-        const blocked = new Error("Could not verify the current QR with PayU. Please check status again.")
-        blocked.code = "PAYU_CLEANUP_FAILED"
-        throw blocked
-      }
-
-      if (verdict.state === "PAID") {
-        const fresh = await Payment.findById(pending._id)
-        const data = qrResponseData(fresh, { status: "SUCCESS", is_paid: verdict.isPaid, qr_code: null, upi_intent: null })
-        if (verdict.isPaid) {
-          return res.status(200).json({ success: true, message: "Payment already received", data })
-        }
-        return res.status(409).json({
-          success: false,
-          code: "PAYMENT_UNDER_VERIFICATION",
-          message: UNDER_VERIFICATION_MESSAGE,
-          data: { ...data, under_verification: true },
-        })
-      }
-      if (verdict.state === "PENDING" && pending.metadata?.qr_code && amountMatches(amount, pending.orderAmount)) {
+      if (!isExpired(pending) && pending.metadata?.qr_code && amountMatches(amount, pending.orderAmount)) {
         if (force) console.log(`[PAYU_QR] force ignored — ${pending.orderId} is still live`)
         return res.status(200).json({
           success: true,
@@ -544,6 +593,14 @@ const generateUPIQRCode = async (req, res) => {
     if (error.code === "PAYMENT_ORDER_LOCKED" || error.code === "PAYMENT_ALREADY_PAID") {
       return res.status(409).json({ success: false, message: error.message })
     }
+    if (error.code === "PAYU_RATE_LIMITED" || error.status === 429 || error.response?.status === 429) {
+      res.set("Retry-After", String(retryAfterSeconds(error)))
+      return res.status(429).json({
+        success: false,
+        code: "PAYU_RATE_LIMITED",
+        message: "PayU is temporarily limiting payment requests. The payment attempt remains pending; please wait before retrying.",
+      })
+    }
     if (["PAYU_QR_UNAVAILABLE", "PAYU_DBQR_NOT_ENABLED", "PAYU_CLEANUP_FAILED", "PAYU_NOT_CONFIGURED"].includes(error.code)) {
       return res.status(502).json({
         success: false,
@@ -562,8 +619,8 @@ const generateUPIQRCode = async (req, res) => {
 }
 
 /**
- * Check Payment Status
- * Called by Dealer App to poll payment status after QR is shown
+ * Read locally stored payment status for the Dealer App. PayU verification
+ * runs from valid callbacks and the bounded reconciliation worker, never here.
  */
 const checkPaymentStatus = async (req, res) => {
   try {
@@ -589,8 +646,23 @@ const checkPaymentStatus = async (req, res) => {
       })
     }
 
-    const verdict = await reconcilePayuPayment(payment, req.app.get("io"))
-    const fresh = await Payment.findById(payment._id)
+    // Status reads are strictly local. Webhooks and the bounded reconciliation
+    // worker are the only paths that contact PayU for verification.
+    const fresh = payment
+    const verifiedSuccess = hasVerifiedPayuSuccess(payment)
+    const verdict = verifiedSuccess
+      ? { state: "PAID", isPaid: !paymentNeedsReview(payment) }
+      : payment.order_status === "SUCCESS"
+        ? { state: "PENDING", isPaid: false }
+        : payment.order_status === "PENDING"
+          ? (paymentNeedsReview(payment)
+            ? { state: "PAID", isPaid: false }
+            : { state: isExpired(payment) ? "EXPIRED" : "PENDING", isPaid: false })
+          : {
+            state: payment.order_status === "FAILED" ? "FAILED" :
+              payment.order_status === "EXPIRED" ? "EXPIRED" : "CLOSED",
+            isPaid: false,
+          }
     // Same response shape the dealer app already understands.
     const appStatus = {
       PAID: "PAID",
@@ -606,7 +678,7 @@ const checkPaymentStatus = async (req, res) => {
       data: {
         order_id,
         order_status: appStatus,
-        local_status: fresh?.order_status || payment.order_status,
+        local_status: verifiedSuccess ? (fresh?.order_status || payment.order_status) : "PENDING",
         amount: payment.orderAmount,
         payment_method: fresh?.payment_method || null,
         transaction_id: fresh?.transaction_id || null,
@@ -616,7 +688,7 @@ const checkPaymentStatus = async (req, res) => {
         // PayU confirmed the money but it was not applied to the booking
         // (amount mismatch / duplicate / paid after a method switch). The app
         // must stop and must not offer another way to collect.
-        under_verification: verdict.state === "PAID" && !verdict.isPaid,
+        under_verification: (payment.order_status === "SUCCESS" && !verifiedSuccess) || (verdict.state === "PAID" && !verdict.isPaid),
       },
     })
   } catch (error) {
@@ -648,12 +720,23 @@ const payuWebhook = async (req, res) => {
     // PayU has one merchant-wide webhook, so wallet top-ups land here too.
     if (payment?.payment_type === "WALLET_TOPUP" && payment.metadata?.gateway === PAYU_GATEWAY) {
       try {
-        const verified = await verifyAndRecordWalletTopup(payment)
-        if (verified.status === "SUCCESS") await finalizeWalletTopup(payment._id)
+        const alreadyVerified = payment.order_status === "SUCCESS" &&
+          String(payment.gateway_status || "").toUpperCase() === "SUCCESS" &&
+          payment.verified_timestamp && payment.metadata?.verified_via === "payu_verify_payment" &&
+          Number.isFinite(Number(payment.verified_amount)) &&
+          Number(Number(payment.verified_amount).toFixed(2)) === Number(Number(payment.orderAmount).toFixed(2))
+        const verified = alreadyVerified
+          ? { status: "SUCCESS", deduplicated: true }
+          : await verifyAndRecordWalletTopup(payment, { force: true, callbackStatus: body.status })
+        if (verified.status === "SUCCESS") await finalizeWalletTopup(payment._id, { io: req.app.get("io") })
         console.log(`[PAYU_WEBHOOK] Wallet top-up ${payment.orderId} → ${verified.status}`)
         return res.status(200).json({ success: true, message: "Wallet top-up webhook processed" })
       } catch (topupError) {
         console.error("[PAYU_WEBHOOK] Wallet top-up verification/finalization failed", { orderId: payment.orderId, message: topupError.message })
+        if (topupError.code === "PAYU_RATE_LIMITED" || topupError.status === 429 || topupError.response?.status === 429) {
+          res.set("Retry-After", String(retryAfterSeconds(topupError)))
+          return res.status(503).json({ success: false, code: "PAYU_RATE_LIMITED", message: "Payment notification is queued for safe retry" })
+        }
         return res.status(500).json({ success: false, message: "Wallet top-up processing failed" })
       }
     }
@@ -664,9 +747,13 @@ const payuWebhook = async (req, res) => {
 
     let verdict
     try {
-      verdict = await reconcilePayuPayment(payment, req.app.get("io"))
+      verdict = await reconcilePayuPayment(payment, req.app.get("io"), { force: true, callbackStatus: body.status })
     } catch (verifyError) {
       console.error(`[PAYU_WEBHOOK] Verification failed for ${payment.orderId}:`, verifyError.message)
+      if (verifyError.code === "PAYU_RATE_LIMITED" || verifyError.status === 429 || verifyError.response?.status === 429) {
+        res.set("Retry-After", String(retryAfterSeconds(verifyError)))
+        return res.status(503).json({ success: false, code: "PAYU_RATE_LIMITED", message: "Payment notification is queued for safe retry" })
+      }
       return res.status(502).json({ success: false, message: "Payment verification failed" })
     }
     await Payment.updateOne(
@@ -675,10 +762,8 @@ const payuWebhook = async (req, res) => {
     )
     console.log(`[PAYU_WEBHOOK] ${payment.orderId} → ${verdict.state} (paid=${verdict.isPaid})`)
 
-    // No global broadcast: no client listened to "payment:success", and it
-    // leaked order/booking ids and amounts to every connected socket. The
-    // customer is told through its own room (booking:ready_for_delivery) and
-    // the dealer app learns the result from its status poll.
+    // Only clients joined to their authorized dealer/booking rooms receive
+    // payment updates; the event payload itself is never trusted as proof.
     res.status(200).json({ success: true, message: "Webhook processed" })
   } catch (error) {
     console.error("[PAYU_WEBHOOK] Error:", error.message)

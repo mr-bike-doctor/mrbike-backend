@@ -322,7 +322,8 @@ const corsOptions = {
   },
   methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
   credentials: true,
-  allowedHeaders: ["Content-Type", "Authorization", "token", "x-idempotency-key"],
+  allowedHeaders: ["Content-Type", "Authorization", "token", "x-idempotency-key", "x-request-id", "x-screen-name"],
+  exposedHeaders: ["Retry-After", "RateLimit-Limit", "RateLimit-Remaining", "RateLimit-Reset", "x-request-id"],
 };
 
 app.use(cors(corsOptions));
@@ -384,6 +385,22 @@ io.on("connection", (socket) => {
     }
   });
 
+  // Payment result notifications are available to the authenticated owner
+  // even when they have gone offline and therefore cannot join the booking
+  // alert room. The room is still scoped to the dealer's own identity.
+  socket.on("payment:joinDealer", (payload = {}) => {
+    const dealerId = String(payload?.dealerId || "");
+    if (
+      socket.data.actor?.role !== "dealer" ||
+      String(socket.data.actor.id) !== dealerId ||
+      !mongoose.Types.ObjectId.isValid(dealerId)
+    ) {
+      socket.emit("payment:joinDenied", { reason: "unauthorized" });
+      return;
+    }
+    socket.join(`dealer:${dealerId}`);
+  });
+
   // Customer/provider tracking and booking updates share this room. Only a
   // booking participant (or an active admin) may subscribe to its events.
   socket.on("booking:joinUser", createBookingRoomJoinHandler());
@@ -427,6 +444,35 @@ app.use(bodyParser.json({
 }));
 app.use(bodyParser.urlencoded({ limit: "50mb", extended: true }));
 app.use(cookieParser());
+
+// Compact development diagnostics: never log bodies, query strings, tokens,
+// customer details, or payment identifiers. Request IDs are returned in the
+// response so app/server traces can be correlated safely.
+app.use((req, res, next) => {
+  const suppliedId = String(req.headers["x-request-id"] || "")
+  const requestId = /^[a-zA-Z0-9._:-]{1,80}$/.test(suppliedId) ? suppliedId : crypto.randomUUID()
+  req.requestId = requestId
+  res.setHeader("x-request-id", requestId)
+  const startedAt = process.hrtime.bigint()
+  res.on("finish", () => {
+    if (process.env.NODE_ENV === "production") return
+    const rawPath = String(req.originalUrl || req.path || "").split("?")[0]
+    const endpoint = rawPath
+      .split("/")
+      .map((part) => /^[a-f0-9]{24}$/i.test(part) || /^\d{7,}$/.test(part) || /^[A-Z0-9_-]{16,}$/i.test(part) ? ":id" : part)
+      .join("/")
+    const durationMs = Number(process.hrtime.bigint() - startedAt) / 1e6
+    console.info("[API_METRIC]", JSON.stringify({
+      requestId,
+      method: req.method,
+      endpoint,
+      screen: String(req.headers["x-screen-name"] || "unknown").slice(0, 60),
+      status: res.statusCode,
+      durationMs: Number(durationMs.toFixed(1)),
+    }))
+  })
+  next()
+})
 
 // One validation boundary and category-specific throttling for every API mount.
 app.use(validateRequest);

@@ -19,6 +19,7 @@ const BOOKING_ID = new mongoose.Types.ObjectId().toString();
 const CUSTOMER_ID = new mongoose.Types.ObjectId().toString();
 const OTHER_CUSTOMER_ID = new mongoose.Types.ObjectId().toString();
 const ADMIN_IDS = Object.fromEntries(["Admin", "Subadmin", "Manager", "Executive", "Telecaller"].map((role) => [role, new mongoose.Types.ObjectId().toString()]));
+const SCHEDULE_DATE = new Date(Date.now() + 14 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
 const fixture = { _id: new mongoose.Types.ObjectId(BOOKING_ID), user_id: new mongoose.Types.ObjectId(CUSTOMER_ID), dealer_id: new mongoose.Types.ObjectId(), status: "confirmed", pickupStatus: "pending", updatedAt: new Date("2026-10-10T00:00:00.000Z"), services: [], additionalServices: [] };
 const makeBooking = () => ({ ...fixture });
 const app = express();
@@ -84,7 +85,7 @@ async function main() {
     assert.strictEqual((await request(port, "GET", `/bookings/${BOOKING_ID}/admin-modification/catalog`, telecallerToken)).status, 403, "Telecaller cannot modify catalog");
     assert.strictEqual((await request(port, "GET", `/bookings/${BOOKING_ID}/admin-modification/catalog`, token(OTHER_CUSTOMER_ID, 4))).status, 404, "unrelated customer cannot access booking");
 
-    const schedulePreview = await request(port, "POST", `/bookings/${BOOKING_ID}/admin-modification/preview`, managerToken, { scheduleDate: "2026-10-20", timeSlot: "10:00-12:00" });
+    const schedulePreview = await request(port, "POST", `/bookings/${BOOKING_ID}/admin-modification/preview`, managerToken, { scheduleDate: SCHEDULE_DATE, timeSlot: "10:00-12:00" });
     assert.strictEqual(schedulePreview.status, 503, `schedule preview fails closed without atomic garage availability: ${JSON.stringify(schedulePreview.body)}`);
     const paidBooking = { ...makeBooking(), status: "confirmed", billStatus: "paid" };
     Booking.findById = () => ({ select: () => ({ lean: async () => ({ _id: BOOKING_ID, user_id: CUSTOMER_ID, dealer_id: String(fixture.dealer_id) }), then: (resolve, reject) => Promise.resolve(paidBooking).then(resolve, reject) }), then: (resolve, reject) => Promise.resolve(paidBooking).then(resolve, reject) });
@@ -104,11 +105,11 @@ async function main() {
     assert.strictEqual(declined.status, 200);
     assert.strictEqual(declined.body.status, "rejected");
 
-    const staleApply = await request(port, "POST", `/bookings/${BOOKING_ID}/admin-modification`, managerToken, { scheduleDate: "2026-10-20", timeSlot: "10:00-12:00", expectedUpdatedAt: "2026-10-09T00:00:00.000Z", reason: "support", consentReference: consentId });
+    const staleApply = await request(port, "POST", `/bookings/${BOOKING_ID}/admin-modification`, managerToken, { scheduleDate: SCHEDULE_DATE, timeSlot: "10:00-12:00", expectedUpdatedAt: "2026-10-09T00:00:00.000Z", reason: "support", consentReference: consentId });
     assert.strictEqual(staleApply.status, 409, "stale booking version is rejected before mutation");
     Booking.findOne = () => ({ session: () => Promise.resolve(makeBooking()) });
     BookingChangeConsent.findOne = () => ({ session: () => Promise.resolve({ _id: consentId, expectedUpdatedAt: fixture.updatedAt }) });
-    const approvedApply = await request(port, "POST", `/bookings/${BOOKING_ID}/admin-modification`, managerToken, { scheduleDate: "2026-10-20", timeSlot: "10:00-12:00", expectedUpdatedAt: fixture.updatedAt.toISOString(), reason: "support", consentReference: consentId });
+    const approvedApply = await request(port, "POST", `/bookings/${BOOKING_ID}/admin-modification`, managerToken, { scheduleDate: SCHEDULE_DATE, timeSlot: "10:00-12:00", expectedUpdatedAt: fixture.updatedAt.toISOString(), reason: "support", consentReference: consentId });
     assert.strictEqual(approvedApply.status, 503, "approved apply still fails closed while atomic garage slot availability is unavailable");
     assert.strictEqual(approvedApply.body.code, "SCHEDULE_AVAILABILITY_UNVERIFIED");
     console.log("Authenticated admin booking modification HTTP integration checks passed");

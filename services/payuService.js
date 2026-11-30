@@ -18,9 +18,12 @@
 const axios = require("axios")
 const crypto = require("crypto")
 const QRCode = require("qrcode")
+const payuRequestGate = require("./payuMerchantRequestGate")
 
 const PAYU_GATEWAY = "PAYU"
 const PAYU_RESOURCE_DBQR = "PAYU_DBQR"
+const verifyInFlight = new Map()
+let verifyRequestCount = 0
 
 const isProduction = () => String(process.env.PAYU_ENV || "").toLowerCase() === "production"
 
@@ -129,11 +132,57 @@ const mapPayuStatus = (status) => {
 
 const form = (fields) => new URLSearchParams(fields).toString()
 
-const postForm = (url, fields) =>
-  axios.post(url, form(fields), {
-    headers: { "Content-Type": "application/x-www-form-urlencoded", Accept: "application/json" },
-    timeout: 20000,
-  })
+const retryAfterMs = (headers = {}, now = Date.now()) => {
+  const raw = typeof headers?.get === "function"
+    ? headers.get("retry-after")
+    : Object.entries(headers || {}).find(([key]) => key.toLowerCase() === "retry-after")?.[1]
+  if (raw == null) return null
+  const seconds = Number(raw)
+  if (Number.isFinite(seconds) && seconds > 0) return Math.ceil(seconds * 1000)
+  const date = Date.parse(String(raw))
+  return Number.isFinite(date) && date > now ? date - now : null
+}
+
+const postForm = async (url, fields) => {
+  // One Mongo-backed gate is shared by every backend process, PayU command,
+  // webhook-triggered verification, and the pending-payment sweep.
+  await payuRequestGate.acquirePayuRequestSlot()
+  try {
+    if (fields?.command === "verify_payment") {
+      verifyRequestCount += 1
+      if (process.env.NODE_ENV !== "production") {
+        console.info("[EXTERNAL_API_METRIC]", JSON.stringify({ provider: "payu", operation: "verify_payment", count: verifyRequestCount }))
+      }
+    }
+    const response = await axios.post(url, form(fields), {
+      headers: { "Content-Type": "application/x-www-form-urlencoded", Accept: "application/json" },
+      timeout: 20000,
+    })
+    await payuRequestGate.notePayuRequestSuccess().catch((gateError) => {
+      console.error("[PAYU] Could not reset merchant rate-limit counter", gateError.message)
+    })
+    return response
+  } catch (error) {
+    if (error?.response?.status === 429 || error?.status === 429 || error?.code === "PAYU_RATE_LIMITED") {
+      const headerDelay = retryAfterMs(error.response?.headers) || Number(error.retryAfterMs) || 0
+      let cooldownDelay = headerDelay
+      if (error?.response?.status === 429) {
+        try {
+          cooldownDelay = await payuRequestGate.notePayuRateLimit(headerDelay)
+        } catch (gateError) {
+          // Keep this request classified as rate limited even if Mongo is
+          // temporarily unavailable; other workers will fail closed at the
+          // request gate if they cannot reserve a slot.
+          console.error("[PAYU] Could not persist merchant cooldown", gateError.message)
+        }
+      }
+      error.retryAfterMs = Math.max(headerDelay, Number(cooldownDelay) || 0, 60 * 1000)
+      error.code = "PAYU_RATE_LIMITED"
+      error.status = 429
+    }
+    throw error
+  }
+}
 
 const upstreamMessage = (error) =>
   error.response?.data?.error ||
@@ -183,12 +232,21 @@ const createDynamicQr = async ({ txnid, amount, bookingId, dealerId, customer, c
     const response = await postForm(getPaymentUrl(), fields)
     data = typeof response.data === "string" ? JSON.parse(response.data) : response.data || {}
   } catch (error) {
+    const rateLimited = error?.code === "PAYU_RATE_LIMITED" || error?.response?.status === 429 || error?.status === 429
     console.error("[PAYU_QR] Create QR failed", {
       txnid,
       status: error.response?.status,
       message: upstreamMessage(error),
     })
-    throw qrError(`PayU could not create the UPI QR: ${upstreamMessage(error)}`)
+    const wrapped = qrError(
+      `PayU could not create the UPI QR: ${upstreamMessage(error)}`,
+      rateLimited ? "PAYU_RATE_LIMITED" : "PAYU_QR_UNAVAILABLE",
+    )
+    if (rateLimited) {
+      wrapped.status = 429
+      wrapped.retryAfterMs = Number(error.retryAfterMs) || 60 * 1000
+    }
+    throw wrapped
   }
 
   const qrString = typeof data?.result?.qrString === "string" ? data.result.qrString.trim() : ""
@@ -207,7 +265,7 @@ const createDynamicQr = async ({ txnid, amount, bookingId, dealerId, customer, c
     })
     if (String(errorCode || "").toUpperCase() === "E308") {
       throw qrError(
-        "PayU DBQR is not enabled for this merchant account (E308). Ask PayU to activate DBQR for the test merchant MID; do not switch to production.",
+        "PayU DBQR is not enabled for this merchant account (E308). Ask PayU to activate DBQR for the configured MID.",
         "PAYU_DBQR_NOT_ENABLED",
       )
     }
@@ -260,7 +318,7 @@ const buildCheckoutRequest = ({ txnid, amount, productinfo, customer, udf1 = "",
  * verify_payment for one txnid. Returns the transaction_details row, or
  * { status: "not found" } when PayU has no record of it.
  */
-const verifyPayment = async (txnid) => {
+const verifyPaymentFromGateway = async (txnid) => {
   const config = getPayuConfig()
   if (!config) throw qrError("PayU is not configured", "PAYU_NOT_CONFIGURED")
   const command = "verify_payment"
@@ -278,12 +336,27 @@ const verifyPayment = async (txnid) => {
   return details
 }
 
+// Coalesce same-process requests as a final guard; payuVerificationService
+// provides the shared Mongo lease and cache across backend workers.
+const verifyPayment = async (txnid) => {
+  const key = String(txnid)
+  const pending = verifyInFlight.get(key)
+  if (pending) return pending
+  const verification = verifyPaymentFromGateway(key)
+  verifyInFlight.set(key, verification)
+  try {
+    return await verification
+  } finally {
+    if (verifyInFlight.get(key) === verification) verifyInFlight.delete(key)
+  }
+}
+
 /**
  * cancel_qr_payment. Resolves when the QR is no longer payable (cancelled
  * now, or PayU has no in-progress transaction for it). Throws with
  * code PAYU_ALREADY_PAID if verification shows it was paid.
  */
-const cancelQr = async (txnid) => {
+const cancelQr = async (txnid, { verify = verifyPayment } = {}) => {
   const config = getPayuConfig()
   if (!config) throw qrError("PayU is not configured", "PAYU_NOT_CONFIGURED")
   const command = "cancel_qr_payment"
@@ -308,11 +381,12 @@ const cancelQr = async (txnid) => {
     }
   } catch (error) {
     // Transport failure / 5xx is an outage — never assume the QR is dead.
+    if (error.response?.status === 429) throw error
     if (!error.response || error.response.status >= 500) throw error
   }
 
   // Whatever cancel said, PayU's own verdict decides whether it is safe.
-  const details = await verifyPayment(txnid)
+  const details = await verify(txnid)
   const verdict = mapPayuStatus(details.status)
   if (verdict === "SUCCESS") {
     const paid = new Error(`PayU transaction ${txnid} is already paid`)
@@ -333,6 +407,8 @@ module.exports = {
   formatAmount,
   buildTxnId,
   mapPayuStatus,
+  retryAfterMs,
+  postForm,
   paymentRequestHash,
   commandHash,
   expectedResponseHash,
