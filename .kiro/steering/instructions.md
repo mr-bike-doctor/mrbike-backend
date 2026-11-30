@@ -148,7 +148,7 @@ npm run create-indexes
 
 ## Deployment
 - CI/CD via GitHub Actions (`.github/workflows/deploy.yml`)
-- Production domain: `https://api.mrbikedoctor.cloud`
+- Production domain: `https://api.mrbikedoctor.com`
 - Node.js engine pinned to `16.x`
 
 ## Key Notes

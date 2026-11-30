@@ -53,7 +53,7 @@ FIREBASE_CLIENT_EMAIL="your_client_email"
 PAYU_KEY="your_merchant_key"
 PAYU_SALT="your_merchant_salt"
 PAYU_ENV="test"            # "production" for live
-PAYU_CALLBACK_BASE_URL="https://api.mrbikedoctor.cloud"
+PAYU_CALLBACK_BASE_URL="https://api.mrbikedoctor.com"
 RAZORPAY_KEY_ID="your_razorpay_key"
 RAZORPAY_KEY_SECRET="your_razorpay_secret"
 

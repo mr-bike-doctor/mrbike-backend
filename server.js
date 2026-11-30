@@ -140,7 +140,7 @@
 //    ============================== */
 // const ALLOWED_ORIGINS = [
 //   "https://dr-bike-frontend.vercel.app/",
-//   "https://admin.mrbikedoctor.cloud",
+//   "https://admin.mrbikedoctor.com",
 // ];
 
 // app.use(cors({

@@ -251,7 +251,7 @@ const run = async () => {
     const req = payu.buildCheckoutRequest({
       txnid: "WTOP1", amount: 500, productinfo: "Wallet Topup",
       customer: { name: "Shop & Co.", email: "d@x.in", phone: "9876543210" },
-      udf1: "dealer1", surl: "https://api.mrbikedoctor.cloud/bikedoctor/payu/webhook", furl: "https://api.mrbikedoctor.cloud/bikedoctor/payu/webhook",
+      udf1: "dealer1", surl: "https://api.mrbikedoctor.com/bikedoctor/payu/webhook", furl: "https://api.mrbikedoctor.com/bikedoctor/payu/webhook",
     })
     assert.strictEqual(req.action, "https://secure.payu.in/_payment")
     assert.strictEqual(req.fields.amount, "500.00")
@@ -277,7 +277,7 @@ const run = async () => {
     const expectedHash = crypto.createHash("sha512").update(signedFields).digest("hex")
     assert.strictEqual(req.fields.hash, expectedHash, "request hash matches PayU's documented SHA-512 formula")
     assert.ok(!JSON.stringify(req).includes("testsalt"), "salt never leaves the server")
-    assert.strictEqual(payu.getCallbackBaseUrl(), "https://api.mrbikedoctor.cloud", "callbacks never use BACKEND_URL")
+    assert.strictEqual(payu.getCallbackBaseUrl(), "https://api.mrbikedoctor.com", "callbacks never use BACKEND_URL")
     process.env.PAYU_ENV = originalEnv
   }
 

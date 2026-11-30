@@ -13,7 +13,7 @@
  *
  * Env: PAYU_KEY, PAYU_SALT, PAYU_ENV ("production" | anything else = test),
  *      PAYU_QR_EXPIRY_MINUTES (default 30),
- *      PAYU_CALLBACK_BASE_URL (default https://api.mrbikedoctor.cloud).
+ *      PAYU_CALLBACK_BASE_URL (default https://api.mrbikedoctor.com).
  */
 const axios = require("axios")
 const crypto = require("crypto")
@@ -46,7 +46,7 @@ const getPayuConfig = () => {
 // Gateway callbacks are never derived from BACKEND_URL: that value has
 // pointed at the retired .com host, which would send PayU callbacks nowhere.
 const getCallbackBaseUrl = () =>
-  (process.env.PAYU_CALLBACK_BASE_URL || "https://api.mrbikedoctor.cloud").replace(/\/+$/, "")
+  (process.env.PAYU_CALLBACK_BASE_URL || "https://api.mrbikedoctor.com").replace(/\/+$/, "")
 
 const getQrExpiryMinutes = () => {
   const configured = Number.parseInt(process.env.PAYU_QR_EXPIRY_MINUTES, 10)
