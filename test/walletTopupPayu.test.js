@@ -81,7 +81,8 @@ const run = async () => {
     Payment.findOne = filter => {
       const row = filter.orderId
         ? rows.get(filter.orderId) || null
-        : [...rows.values()].find(item => item.order_status === "PENDING" && String(item.dealer_id) === String(filter.dealer_id)) || null
+        : [...rows.values()].find(item => item.order_status === "PENDING" && String(item.dealer_id) === String(filter.dealer_id) &&
+            (!filter.createdAt?.$gte || item.createdAt >= filter.createdAt.$gte)) || null
       return query(row)
     }
     Payment.create = async row => {
@@ -91,7 +92,7 @@ const run = async () => {
         error.code = 11000
         throw error
       }
-      const saved = { ...row, _id: `pay-${createCount}`, dealer_id: String(row.dealer_id) }
+      const saved = { ...row, _id: `pay-${createCount}`, dealer_id: String(row.dealer_id), createdAt: new Date() }
       rows.set(row.orderId, saved)
       return saved
     }
@@ -111,7 +112,7 @@ const run = async () => {
     Dealer.updateOne = async () => ({})
     const idempotencyKey = "wallet-deposit-attempt-1"
     const dealer = { _id: "dealer1", shopName: "Shop One", email: "d@x.in", phone: "9876543210" }
-    const invoke = async (amount = 500, useIdempotencyKey = true) => {
+    const invoke = async (amount = 500, useIdempotencyKey = true, key = idempotencyKey) => {
       const payload = Buffer.from(JSON.stringify({ user_id: "dealer1", user_type: 2 })).toString("base64url")
       const response = {
         statusCode: 200,
@@ -120,7 +121,7 @@ const run = async () => {
         json(body) { this.body = body; return this; },
       }
       await createOrderForAdd({
-        headers: { token: `x.${payload}.x`, ...(useIdempotencyKey ? {"x-idempotency-key": idempotencyKey} : {}) },
+        headers: { token: `x.${payload}.x`, ...(useIdempotencyKey ? {"x-idempotency-key": key} : {}) },
         body: { dealer_id: "dealer1", amount },
         dealer_id: "dealer1",
         dealer,
@@ -144,6 +145,21 @@ const run = async () => {
 
     const mismatch = await invoke(501)
     assert.strictEqual(mismatch.statusCode, 409, "a reused key cannot silently change the deposit amount")
+
+    // A new attempt within the reuse window still gets the open checkout or
+    // a 409 for a different amount — no second payable is opened.
+    const secondDevice = await invoke(500, true, "wallet-deposit-attempt-2")
+    assert.strictEqual(secondDevice.body.order_id, first.body.order_id, "recent pending checkout reused across keys")
+    const differentAmount = await invoke(700, true, "wallet-deposit-attempt-3")
+    assert.strictEqual(differentAmount.statusCode, 409)
+    assert.strictEqual(differentAmount.body.code, "WALLET_TOPUP_PENDING")
+
+    // An abandoned checkout older than the window must not block the dealer.
+    rows.get(first.body.order_id).createdAt = new Date(Date.now() - 3 * 60 * 1000)
+    const afterAbandon = await invoke(700, true, "wallet-deposit-attempt-4")
+    assert.strictEqual(afterAbandon.statusCode, 200, "stale pending top-up no longer blocks a new deposit")
+    assert.notStrictEqual(afterAbandon.body.order_id, first.body.order_id, "a fresh PayU txnid is issued")
+    assert.strictEqual(rows.get(first.body.order_id).order_status, "PENDING", "the old order is left for webhook/sweep to settle")
     Payment.findOne = originalFindOne
     Payment.create = originalCreate
     Payment.updateOne = originalUpdateOne

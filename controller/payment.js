@@ -38,6 +38,7 @@ const { verifyPayuTransaction } = require("../services/payuVerificationService")
 const PAYMENT_DEALER_FIELDS =
     "name shopName ownerName email shopEmail personalEmail phone personalPhone wallet";
 
+const WALLET_TOPUP_REUSE_WINDOW_MS = 2 * 60 * 1000;
 const buildWalletTopupOrderId = (dealerId, idempotencyKey) =>
     `WTOP${createHash("sha256").update(`${dealerId}:${idempotencyKey}`).digest("hex").slice(0, 21).toUpperCase()}`;
 
@@ -567,14 +568,19 @@ const createOrderForAdd = async (req, res) => {
 
         // Serialize distinct device retries too, then reuse any unresolved
         // wallet checkout for this dealer instead of opening another payable.
+        // Only a recent pending checkout is reused across keys (double tap,
+        // second device). An older one was almost always abandoned in the
+        // WebView; it stays PENDING and is still credited if PayU later
+        // confirms it, but it must not block the dealer from a new deposit.
         const pending = await Payment.findOne({
             dealer_id: dealer._id,
             payment_type: "WALLET_TOPUP",
             order_status: "PENDING",
             "metadata.gateway": payu.PAYU_GATEWAY,
+            createdAt: { $gte: new Date(Date.now() - WALLET_TOPUP_REUSE_WINDOW_MS) },
         }).sort({ createdAt: -1 });
         if (pending && Number(Number(pending.orderAmount).toFixed(2)) !== topupAmount) {
-            return res.status(409).json({ success: false, code: "WALLET_TOPUP_PENDING", order_id: pending.orderId, message: "A wallet checkout is still pending. Check its status before starting a different amount." });
+            return res.status(409).json({ success: false, code: "WALLET_TOPUP_PENDING", order_id: pending.orderId, message: "A wallet checkout was opened moments ago. If you closed it without paying, try again in about 2 minutes." });
         }
 
         // PayU caps txnid at 25 characters; a retry with the same key maps to
