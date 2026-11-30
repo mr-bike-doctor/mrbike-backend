@@ -17,6 +17,8 @@ process.env.PAYU_ENV = "test"
 delete process.env.PAYU_CALLBACK_BASE_URL
 
 let verifyRow = { status: "pending" }
+let verifyError = null
+let verifyDeferred = false
 axios.post = async (_url, body) => {
   const fields = Object.fromEntries(new URLSearchParams(body))
   return { data: { status: 1, transaction_details: { [fields.var1]: verifyRow } } }
@@ -31,8 +33,12 @@ let verificationCalls = 0
 // Mongo's distributed verification lease for the synthetic string _id rows.
 verificationService.verifyPayuTransaction = async () => {
   verificationCalls += 1
-  return { details: verifyRow, deferred: false }
+  if (verifyError) throw verifyError
+  return { details: verifyRow, deferred: verifyDeferred }
 }
+const walletTopupService = require("../services/walletTopupService")
+const finalizeCalls = []
+walletTopupService.finalizeWalletTopup = async (id) => { finalizeCalls.push(String(id)); return { credited: true } }
 Payment.updateOne = async () => ({})
 const { verifyAndRecordWalletTopup, verifyWalletTopupStatus, mapPayuMode, createOrderForAdd, buildWalletTopupOrderId } = require("../controller/payment")
 
@@ -79,10 +85,11 @@ const run = async () => {
       then(resolve, reject) { return Promise.resolve(value).then(resolve, reject); },
     })
     Payment.findOne = filter => {
-      const row = filter.orderId
+      const row = typeof filter.orderId === "string"
         ? rows.get(filter.orderId) || null
-        : [...rows.values()].find(item => item.order_status === "PENDING" && String(item.dealer_id) === String(filter.dealer_id) &&
-            (!filter.createdAt?.$gte || item.createdAt >= filter.createdAt.$gte)) || null
+        : [...rows.values()]
+            .filter(item => item.order_status === "PENDING" && String(item.dealer_id) === String(filter.dealer_id) && item.orderId !== filter.orderId?.$ne)
+            .sort((a, b) => b.createdAt - a.createdAt)[0] || null
       return query(row)
     }
     Payment.create = async row => {
@@ -117,6 +124,8 @@ const run = async () => {
       const response = {
         statusCode: 200,
         body: null,
+        headers: {},
+        set(name, value) { this.headers[name] = value; return this; },
         status(code) { this.statusCode = code; return this; },
         json(body) { this.body = body; return this; },
       }
@@ -154,12 +163,78 @@ const run = async () => {
     assert.strictEqual(differentAmount.statusCode, 409)
     assert.strictEqual(differentAmount.body.code, "WALLET_TOPUP_PENDING")
 
-    // An abandoned checkout older than the window must not block the dealer.
-    rows.get(first.body.order_id).createdAt = new Date(Date.now() - 3 * 60 * 1000)
+    // ── Older unresolved checkout: reconciled with PayU before a new one ──
+    const seedStale = (orderId, amount = 500) => {
+      rows.clear()
+      rows.set(orderId, {
+        _id: `stale-${orderId}`, orderId, dealer_id: "dealer1", orderAmount: amount,
+        payment_type: "WALLET_TOPUP", order_status: "PENDING", metadata: { gateway: "PAYU" },
+        createdAt: new Date(Date.now() - 3 * 60 * 1000),
+      })
+      verificationCalls = 0
+      finalizeCalls.length = 0
+      verifyError = null
+      verifyDeferred = false
+    }
+    const createsBefore = () => createCount
+
+    // Still unpaid at PayU (closed WebView): fresh checkout, old row untouched.
+    seedStale("WTOPSTALEPENDING")
+    verifyRow = { status: "pending" }
     const afterAbandon = await invoke(700, true, "wallet-deposit-attempt-4")
-    assert.strictEqual(afterAbandon.statusCode, 200, "stale pending top-up no longer blocks a new deposit")
-    assert.notStrictEqual(afterAbandon.body.order_id, first.body.order_id, "a fresh PayU txnid is issued")
-    assert.strictEqual(rows.get(first.body.order_id).order_status, "PENDING", "the old order is left for webhook/sweep to settle")
+    assert.strictEqual(afterAbandon.statusCode, 200, "stale unpaid top-up no longer blocks a new deposit")
+    assert.notStrictEqual(afterAbandon.body.order_id, "WTOPSTALEPENDING", "a fresh PayU txnid is issued")
+    assert.strictEqual(rows.get("WTOPSTALEPENDING").order_status, "PENDING", "an unpaid row is never marked failed by the app flow")
+    assert.strictEqual(verificationCalls, 1, "the previous attempt is reconciled once before opening a new one")
+    // Duplicate tap of that new attempt: same order, no second reconcile.
+    const afterAbandonRetry = await invoke(700, true, "wallet-deposit-attempt-4")
+    assert.strictEqual(afterAbandonRetry.body.order_id, afterAbandon.body.order_id, "duplicate tap opens the same checkout")
+    assert.strictEqual(verificationCalls, 1, "duplicate tap does not call PayU again")
+
+    // PayU confirms the previous attempt failed: it is recorded FAILED, new checkout opens.
+    seedStale("WTOPSTALEFAILED")
+    verifyRow = { status: "failure", amt: "500.00" }
+    const afterFailed = await invoke(500, true, "wallet-deposit-attempt-5")
+    assert.strictEqual(afterFailed.statusCode, 200, "failed checkout recovery")
+    assert.strictEqual(rows.get("WTOPSTALEFAILED").order_status, "FAILED", "PayU's failed verdict is recorded")
+    assert.notStrictEqual(afterFailed.body.order_id, "WTOPSTALEFAILED")
+    assert.notStrictEqual(afterFailed.body.checkout.fields.txnid, "WTOPSTALEFAILED", "the old txnid is never resubmitted")
+
+    // PayU says the previous attempt was paid: credit it (idempotent ledger) and open nothing new.
+    seedStale("WTOPSTALEPAID")
+    verifyRow = { status: "success", amt: "500.00", transaction_amount: "500.00", mihpayid: "999" }
+    let created = createsBefore()
+    const afterPaid = await invoke(500, true, "wallet-deposit-attempt-6")
+    assert.strictEqual(afterPaid.statusCode, 409)
+    assert.strictEqual(afterPaid.body.code, "WALLET_TOPUP_PREVIOUS_SUCCESS")
+    assert.deepStrictEqual(finalizeCalls, ["stale-WTOPSTALEPAID"], "paid previous top-up is credited through finalizeWalletTopup")
+    assert.strictEqual(createCount, created, "no second payable checkout when the previous one was paid")
+
+    // PayU rate limited: status unknown, so no new checkout; 429 + Retry-After.
+    seedStale("WTOPSTALE429")
+    verifyError = Object.assign(new Error("Too many requests"), { code: "PAYU_RATE_LIMITED", status: 429, retryAfterMs: 90000 })
+    created = createsBefore()
+    const limited = await invoke(500, true, "wallet-deposit-attempt-7")
+    assert.strictEqual(limited.statusCode, 429, "HTTP 429 while reconciling blocks a possibly-duplicate payment")
+    assert.strictEqual(limited.headers["Retry-After"], "90")
+    assert.strictEqual(limited.body.code, "WALLET_TOPUP_PREVIOUS_UNVERIFIED")
+    assert.strictEqual(createCount, created, "no new order while the previous status is unknown")
+    assert.strictEqual(rows.get("WTOPSTALE429").order_status, "PENDING", "rate limit never marks the previous row failed")
+    // 429 recovery: once PayU answers, the dealer can deposit.
+    verifyError = null
+    verifyRow = { status: "pending" }
+    const recovered = await invoke(500, true, "wallet-deposit-attempt-7")
+    assert.strictEqual(recovered.statusCode, 200, "deposit recovers after the PayU cooldown")
+
+    // Verification lease/cooldown held elsewhere (deferred): also unknown → 429.
+    seedStale("WTOPSTALEDEFER")
+    verifyRow = { status: "pending" }
+    verifyDeferred = true
+    const deferred = await invoke(500, true, "wallet-deposit-attempt-8")
+    assert.strictEqual(deferred.statusCode, 429)
+    assert.ok(Number(deferred.headers["Retry-After"]) > 0)
+    verifyDeferred = false
+    verifyRow = { status: "pending" }
     Payment.findOne = originalFindOne
     Payment.create = originalCreate
     Payment.updateOne = originalUpdateOne

@@ -30,7 +30,8 @@ const {
     enqueuePaymentReconciliation,
     completeReconciliationTask,
 } = require("../services/paymentReconciliationService");
-const { finalizeWalletTopup } = require("../services/walletTopupService");
+const walletTopupService = require("../services/walletTopupService");
+const { finalizeWalletTopup } = walletTopupService;
 const payu = require("../services/payuService");
 const { createHash, randomBytes } = require("crypto");
 const { verifyPayuTransaction } = require("../services/payuVerificationService");
@@ -498,6 +499,41 @@ const verifyWalletTopupStatus = async (req, res) => {
     }
 };
 
+
+// Settle an older unresolved top-up before a new checkout is opened. Never
+// marks anything failed itself: only PayU's verdict (via
+// verifyAndRecordWalletTopup) moves the row, and a paid row is credited
+// through the idempotent ledger path.
+const STALE_TOPUP_FRESH_VERIFY_MS = 60 * 1000;
+async function reconcileStaleWalletTopup(payment, io = null) {
+    const verifiedAt = new Date(payment.metadata?.payu_verification?.verified_at || 0).getTime();
+    const force = !(Number.isFinite(verifiedAt) && Date.now() - verifiedAt < STALE_TOPUP_FRESH_VERIFY_MS);
+    let verified;
+    try {
+        verified = await verifyAndRecordWalletTopup(payment, { force });
+    } catch (error) {
+        if (error.code === "PAYU_AMOUNT_MISMATCH") {
+            // Paid with a different amount: never auto-credited, left PENDING
+            // for admin review. It must not block a new deposit.
+            console.error("[WALLET_TOPUP] Previous top-up needs review", { orderId: payment.orderId });
+            return { state: "REVIEW" };
+        }
+        const rateLimited = error.code === "PAYU_RATE_LIMITED" || error.status === 429 || error.response?.status === 429;
+        return { state: "UNKNOWN", retryAfterMs: Number(error.retryAfterMs) || (rateLimited ? 60 * 1000 : 15 * 1000) };
+    }
+    if (verified.status === "SUCCESS") {
+        const finalization = await walletTopupService.finalizeWalletTopup(payment._id, { io });
+        return { state: "SUCCESS", credited: Boolean(finalization?.credited || finalization?.wallet) };
+    }
+    if (verified.deferred) {
+        const current = await Payment.findById(payment._id).lean?.() ?? null;
+        const until = new Date(current?.metadata?.payu_verification?.retry_after_until || 0).getTime();
+        const retryAfterMs = Number.isFinite(until) && until > Date.now() ? until - Date.now() : 15 * 1000;
+        return { state: "UNKNOWN", retryAfterMs };
+    }
+    return { state: verified.status }; // FAILED, or PENDING / not found at PayU
+}
+
 const createOrderForAdd = async (req, res) => {
     let walletLockToken = null;
     let walletLockDealerId = null;
@@ -568,25 +604,67 @@ const createOrderForAdd = async (req, res) => {
 
         // Serialize distinct device retries too, then reuse any unresolved
         // wallet checkout for this dealer instead of opening another payable.
-        // Only a recent pending checkout is reused across keys (double tap,
-        // second device). An older one was almost always abandoned in the
-        // WebView; it stays PENDING and is still credited if PayU later
-        // confirms it, but it must not block the dealer from a new deposit.
-        const pending = await Payment.findOne({
+        // Another unresolved top-up for this dealer (a different idempotency
+        // key: second device, old app build, or a checkout closed unpaid):
+        //  - created within the reuse window → reuse it (same amount) or 409,
+        //    so a double tap never opens a second payable checkout;
+        //  - older → reconcile it with PayU first (rate-limited, cached,
+        //    leased). Paid → credit it and tell the dealer. Failed or still
+        //    unpaid → leave that row untouched and open a fresh checkout.
+        //    Unknown (PayU cooldown / check in progress) → 429 Retry-After.
+        const ownOrderId = buildWalletTopupOrderId(dealer._id, idempotencyKey);
+        // A repeat of this same attempt (double tap / network retry) goes
+        // straight to its own order; nothing else is reconciled for it.
+        const ownExisting = await Payment.findOne({ orderId: ownOrderId });
+        const pending = ownExisting ? null : await Payment.findOne({
             dealer_id: dealer._id,
             payment_type: "WALLET_TOPUP",
             order_status: "PENDING",
             "metadata.gateway": payu.PAYU_GATEWAY,
-            createdAt: { $gte: new Date(Date.now() - WALLET_TOPUP_REUSE_WINDOW_MS) },
+            orderId: { $ne: ownOrderId },
         }).sort({ createdAt: -1 });
-        if (pending && Number(Number(pending.orderAmount).toFixed(2)) !== topupAmount) {
-            return res.status(409).json({ success: false, code: "WALLET_TOPUP_PENDING", order_id: pending.orderId, message: "A wallet checkout was opened moments ago. If you closed it without paying, try again in about 2 minutes." });
+        let reusable = null;
+        let reuseRemainingMs = 0;
+        if (pending) {
+            const ageMs = Date.now() - new Date(pending.createdAt || pending.metadata?.created_at || 0).getTime();
+            if (Number.isFinite(ageMs) && ageMs < WALLET_TOPUP_REUSE_WINDOW_MS) {
+                reuseRemainingMs = WALLET_TOPUP_REUSE_WINDOW_MS - Math.max(0, ageMs);
+                if (Number(Number(pending.orderAmount).toFixed(2)) !== topupAmount) {
+                    const retryAfterSeconds = Math.max(1, Math.ceil(reuseRemainingMs / 1000));
+                    res.set?.("Retry-After", String(retryAfterSeconds));
+                    return res.status(409).json({ success: false, code: "WALLET_TOPUP_PENDING", order_id: pending.orderId, retry_after_seconds: retryAfterSeconds, message: `A wallet checkout was opened moments ago. If you closed it without paying, try again in ${retryAfterSeconds} seconds.` });
+                }
+                reusable = pending;
+            } else {
+                const previous = await reconcileStaleWalletTopup(pending, req.app?.get?.("io"));
+                if (previous.state === "SUCCESS") {
+                    return res.status(409).json({
+                        success: false,
+                        code: "WALLET_TOPUP_PREVIOUS_SUCCESS",
+                        order_id: pending.orderId,
+                        amount: pending.orderAmount,
+                        wallet_credited: previous.credited,
+                        message: `Your previous deposit of ₹${pending.orderAmount} was successful and has been added to your wallet.`,
+                    });
+                }
+                if (previous.state === "UNKNOWN") {
+                    const retryAfterSeconds = Math.max(1, Math.ceil(previous.retryAfterMs / 1000));
+                    res.set?.("Retry-After", String(retryAfterSeconds));
+                    return res.status(429).json({
+                        success: false,
+                        code: "WALLET_TOPUP_PREVIOUS_UNVERIFIED",
+                        order_id: pending.orderId,
+                        retry_after_seconds: retryAfterSeconds,
+                        message: `We are confirming your previous deposit with PayU. Please try again in ${retryAfterSeconds} seconds.`,
+                    });
+                }
+            }
         }
 
         // PayU caps txnid at 25 characters; a retry with the same key maps to
         // the same transaction id and Payment.orderId's unique index.
-        const orderId = pending?.orderId || buildWalletTopupOrderId(dealer._id, idempotencyKey);
-        let existing = pending || await Payment.findOne({ orderId });
+        const orderId = reusable?.orderId || ownOrderId;
+        let existing = reusable || ownExisting;
         if (existing) {
             if (String(existing.dealer_id) !== String(dealer._id) || Number(existing.orderAmount.toFixed(2)) !== topupAmount) {
                 return res.status(409).json({ success: false, code: "IDEMPOTENCY_KEY_REUSED", message: "This deposit request was already used with different details" });
@@ -673,6 +751,7 @@ const createOrderForAdd = async (req, res) => {
             order_id: orderId,
             gateway: payu.PAYU_GATEWAY,
             reused,
+            ...(reusable ? { retry_new_after_seconds: Math.max(1, Math.ceil(reuseRemainingMs / 1000)) } : {}),
             // The app POSTs these fields to `action` inside a WebView and
             // closes it once PayU redirects to `callback_url`.
             checkout: { ...checkout, callback_url: existing?.metadata?.payu_checkout_callback_url || callbackUrl },
