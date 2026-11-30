@@ -20,6 +20,7 @@
  */
 const Payment = require("../models/Payment")
 const payu = require("../services/payuService")
+const payuRequestGate = require("../services/payuMerchantRequestGate")
 
 const MINUTE = 60 * 1000
 const STALE_AFTER_MS = 2 * MINUTE
@@ -87,9 +88,14 @@ const staleFilter = (now) => ({
   ],
 })
 
-async function sweepStalePayuPayments({ io = null, now = new Date(), deps } = {}) {
+async function sweepStalePayuPayments({ io = null, now = new Date(), deps, cooldownRemainingMs } = {}) {
   if (!isEnabled()) return { skipped: "disabled" }
   if (!payu.getPayuConfig()) return { skipped: "payu_not_configured" }
+  // While PayU's merchant cooldown is active, don't claim any row: claiming
+  // would push that row's own retry window out without reaching PayU at all.
+  const readCooldown = cooldownRemainingMs || payuRequestGate.payuCooldownRemainingMs
+  const remaining = await readCooldown().catch(() => 0)
+  if (remaining > 0) return { skipped: "payu_cooldown", retryAfterMs: remaining }
   const { reconcilePayuPayment, verifyAndRecordWalletTopup, finalizeWalletTopup } = deps || defaultDeps()
 
   const candidates = await Payment.find(staleFilter(now))

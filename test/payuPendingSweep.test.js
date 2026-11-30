@@ -9,6 +9,11 @@ process.env.PAYU_KEY = "testkey"
 process.env.PAYU_SALT = "testsalt"
 process.env.PAYU_ENV = "test"
 
+const PayuMerchantRequestGate = require("../models/PayuMerchantRequestGate")
+// No merchant cooldown by default; individual cases override this.
+let gateState = null
+PayuMerchantRequestGate.findById = () => ({ lean: async () => gateState })
+
 const sweep = require("../helper/payuPendingSweep")
 const { sweepStalePayuPayments, staleFilter, STALE_AFTER_MS, RECHECK_EVERY_MS, MAX_AGE_MS, OLD_PENDING_RECHECK_EVERY_MS, BATCH_SIZE } = sweep
 
@@ -133,6 +138,22 @@ const run = async () => {
     assert.strictEqual(previousUnboundedRequestCount, 3)
     assert.strictEqual(requests.length, 1)
     console.log(`[PAYU_CONTROLLED_COUNTS] sweep verify requests: before=${previousUnboundedRequestCount}, after=${requests.length}`)
+  }
+
+  // ── Shared merchant cooldown active: no row is claimed, PayU untouched ────
+  {
+    let touched = false
+    Payment.find = () => { touched = true; return query([{ _id: "x" }]) }
+    Payment.findOneAndUpdate = async () => { touched = true; return null }
+    gateState = { cooldownUntil: new Date(Date.now() + 90000) }
+    const result = await sweepStalePayuPayments({ now, deps })
+    assert.strictEqual(result.skipped, "payu_cooldown")
+    assert.ok(result.retryAfterMs > 0 && result.retryAfterMs <= 90000)
+    assert.strictEqual(touched, false, "no candidate read or claim during PayU cooldown")
+    gateState = { cooldownUntil: new Date(Date.now() - 1000) }
+    Payment.find = () => query([])
+    assert.deepStrictEqual(await sweepStalePayuPayments({ now, deps }), { checked: 0, paid: 0, errors: 0, rateLimited: false }, "expired cooldown resumes sweeping")
+    gateState = null
   }
 
   // ── Switched off / unconfigured: no work at all ───────────────────────────

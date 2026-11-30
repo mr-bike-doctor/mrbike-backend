@@ -119,7 +119,14 @@ function createPayuMerchantRequestGate({
     )
   }
 
-  return { acquireSlot, noteRateLimit, noteSuccess }
+  // Read-only: milliseconds left on the shared merchant cooldown (0 if none).
+  const cooldownRemainingMs = async () => {
+    const state = await readRecord()
+    const until = new Date(state?.cooldownUntil || 0).getTime()
+    return Number.isFinite(until) ? Math.max(0, until - now()) : 0
+  }
+
+  return { acquireSlot, noteRateLimit, noteSuccess, cooldownRemainingMs }
 }
 
 const sharedGate = createPayuMerchantRequestGate()
@@ -128,6 +135,7 @@ module.exports = {
   acquirePayuRequestSlot: sharedGate.acquireSlot,
   notePayuRateLimit: sharedGate.noteRateLimit,
   notePayuRequestSuccess: sharedGate.noteSuccess,
+  payuCooldownRemainingMs: sharedGate.cooldownRemainingMs,
   createPayuMerchantRequestGate,
   rateLimitedError,
   GATE_ID,
