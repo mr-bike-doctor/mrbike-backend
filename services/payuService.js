@@ -17,6 +17,7 @@
  */
 const axios = require("axios")
 const crypto = require("crypto")
+const net = require("net")
 const QRCode = require("qrcode")
 const payuRequestGate = require("./payuMerchantRequestGate")
 
@@ -196,6 +197,78 @@ const qrError = (message, code = "PAYU_QR_UNAVAILABLE") => {
   return error
 }
 
+// Free text from PayU is trimmed, capped and stripped of anything that looks
+// like an email or a phone/account number before it reaches logs or clients.
+const sanitizeText = (value, max = 200) => {
+  if (value == null || typeof value === "object") return null
+  const text = String(value)
+    .replace(/[^\s@]+@[^\s@]+/g, "<email>")
+    .replace(/\d{8,}/g, "<number>")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, max)
+  return text || null
+}
+
+/**
+ * Diagnostic fields from a PayU _payment body (success or error HTTP status).
+ * Never includes the hash, key, customer details or the raw body.
+ */
+const payuErrorDetails = (body) => {
+  let data = body
+  if (typeof data === "string") {
+    try {
+      data = JSON.parse(data)
+    } catch {
+      return { message: sanitizeText(data, 120) }
+    }
+  }
+  if (!data || typeof data !== "object") return {}
+  const meta = data.metaData && typeof data.metaData === "object" ? data.metaData : {}
+  // Codes and reference ids are kept verbatim only when they look like ids.
+  const code = (value, max) => (value != null && new RegExp(`^[A-Za-z0-9_.:-]{1,${max}}$`).test(String(value)) ? String(value) : null)
+  return {
+    errorCode: code(data.errorCode ?? meta.errorCode ?? (/^[A-Z]{1,3}\d{2,4}$/i.test(String(data.error || "")) ? data.error : null), 32),
+    statusCode: code(meta.statusCode ?? data.statusCode, 32),
+    referenceId: code(meta.referenceId ?? data.referenceId, 64),
+    message: sanitizeText(meta.message ?? data.message ?? data.error_Message ?? data.errorMessage ?? data.error),
+    payuStatus: sanitizeText(data.status, 32),
+    txnStatus: sanitizeText(meta.txnStatus, 32),
+    unmappedStatus: sanitizeText(meta.unmappedStatus, 32),
+  }
+}
+
+const isE308 = (details) =>
+  [details.errorCode, details.statusCode].some((code) => String(code || "").toUpperCase() === "E308")
+
+const dbqrNotEnabledError = (details) => {
+  const error = qrError(
+    "PayU DBQR is not enabled for this merchant account (E308). Ask PayU to activate DBQR for the configured MID.",
+    "PAYU_DBQR_NOT_ENABLED",
+  )
+  error.payu = details
+  return error
+}
+
+/**
+ * s2s_client_ip: an IPv4-mapped IPv6 address (::ffff:1.2.3.4, as Node
+ * reports IPv4 peers on dual-stack sockets) becomes plain IPv4; genuine IPv6
+ * is kept as-is. `type` is a non-identifying label for diagnostics.
+ */
+const normalizeClientIp = (value) => {
+  const raw = String(value || "").trim()
+  if (!raw) return { ip: null, type: "missing" }
+  const mapped = raw.match(/^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/i)
+  const ip = mapped && net.isIPv4(mapped[1]) ? mapped[1] : raw
+  const family = net.isIP(ip)
+  if (!family) return { ip: null, type: "invalid" }
+  let type = family === 4 ? "ipv4" : "ipv6"
+  if (mapped) type = "ipv4_mapped"
+  if (family === 4 && /^(127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|169\.254\.|0\.)/.test(ip)) type += "_private"
+  if (family === 6 && /^(::1$|f[cd]|fe[89ab])/i.test(ip)) type += "_private"
+  return { ip, type }
+}
+
 /**
  * Create a Dynamic UPI QR. Returns { qrString, qrCode (PNG data URI),
  * paymentId, merchantVpa, expiresAt }.
@@ -206,6 +279,7 @@ const createDynamicQr = async ({ txnid, amount, bookingId, dealerId, customer, c
 
   const backendUrl = getCallbackBaseUrl()
   const expirySeconds = getQrExpiryMinutes() * 60
+  const clientIpInfo = normalizeClientIp(clientIp)
   const fields = {
     key: config.key,
     txnid,
@@ -221,7 +295,7 @@ const createDynamicQr = async ({ txnid, amount, bookingId, dealerId, customer, c
     pg: "DBQR",
     bankcode: "UPIDBQR",
     txn_s2s_flow: "4",
-    s2s_client_ip: clientIp || "127.0.0.1",
+    s2s_client_ip: clientIpInfo.ip || "127.0.0.1",
     s2s_device_info: deviceInfo || "BikeDoctorDealerApp",
     expiry_time: String(expirySeconds),
   }
@@ -233,15 +307,23 @@ const createDynamicQr = async ({ txnid, amount, bookingId, dealerId, customer, c
     data = typeof response.data === "string" ? JSON.parse(response.data) : response.data || {}
   } catch (error) {
     const rateLimited = error?.code === "PAYU_RATE_LIMITED" || error?.response?.status === 429 || error?.status === 429
+    const details = error.response ? payuErrorDetails(error.response.data) : {}
+    const reason = details.message || sanitizeText(upstreamMessage(error)) || "unknown error"
     console.error("[PAYU_QR] Create QR failed", {
       txnid,
       status: error.response?.status,
-      message: upstreamMessage(error),
+      ...details,
+      message: reason,
+      clientIpType: clientIpInfo.type,
+      deviceInfoPresent: Boolean(deviceInfo),
     })
+    if (!rateLimited && isE308(details)) throw dbqrNotEnabledError(details)
+    const codeSuffix = details.errorCode || details.statusCode
     const wrapped = qrError(
-      `PayU could not create the UPI QR: ${upstreamMessage(error)}`,
+      `PayU could not create the UPI QR: ${reason}${codeSuffix ? ` (${codeSuffix})` : ""}${details.referenceId ? ` [ref ${details.referenceId}]` : ""}`,
       rateLimited ? "PAYU_RATE_LIMITED" : "PAYU_QR_UNAVAILABLE",
     )
+    wrapped.payu = details
     if (rateLimited) {
       wrapped.status = 429
       wrapped.retryAfterMs = Number(error.retryAfterMs) || 60 * 1000
@@ -254,24 +336,23 @@ const createDynamicQr = async ({ txnid, amount, bookingId, dealerId, customer, c
   if (!qrString.startsWith("upi://") || (txnStatus && txnStatus !== "pending")) {
     // Failures come either as metaData.message or as top-level
     // { status: "failed", error: "E308", message: "..." }.
-    const reason = String(data?.metaData?.message || data?.message || "").trim()
-    const errorCode = data?.error || data?.metaData?.errorCode || null
+    const details = payuErrorDetails(data)
+    const reason = details.message
+    const errorCode = details.errorCode || details.statusCode
     console.error("[PAYU_QR] Response carried no usable QR", {
       txnid,
+      ...details,
       txnStatus,
-      errorCode,
-      message: reason || null,
       keys: Object.keys(data || {}),
+      clientIpType: clientIpInfo.type,
+      deviceInfoPresent: Boolean(deviceInfo),
     })
-    if (String(errorCode || "").toUpperCase() === "E308") {
-      throw qrError(
-        "PayU DBQR is not enabled for this merchant account (E308). Ask PayU to activate DBQR for the configured MID.",
-        "PAYU_DBQR_NOT_ENABLED",
-      )
-    }
-    throw qrError(
-      `PayU did not return a UPI QR${reason ? `: ${reason}` : ""}${errorCode ? ` (${errorCode})` : ""}`,
+    if (isE308(details)) throw dbqrNotEnabledError(details)
+    const notUsable = qrError(
+      `PayU did not return a UPI QR${reason ? `: ${reason}` : ""}${errorCode ? ` (${errorCode})` : ""}${details.referenceId ? ` [ref ${details.referenceId}]` : ""}`,
     )
+    notUsable.payu = details
+    throw notUsable
   }
 
   // The amount inside the intent must be what we asked for.
@@ -414,6 +495,8 @@ module.exports = {
   expectedResponseHash,
   verifyResponseHash,
   createDynamicQr,
+  normalizeClientIp,
+  payuErrorDetails,
   verifyPayment,
   cancelQr,
 }

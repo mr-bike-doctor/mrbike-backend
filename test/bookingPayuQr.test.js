@@ -102,6 +102,67 @@ const run = async () => {
       (error) => error.code === "PAYU_DBQR_NOT_ENABLED" && /activate DBQR/.test(error.message) && /E308/.test(error.message) && !/test merchant|switch to production/i.test(error.message),
       "E308 tells the operator to activate DBQR for the configured merchant account",
     )
+
+    // E308 delivered with an HTTP error status is classified the same way.
+    const httpError = (status, data) => Object.assign(new Error(`Request failed with status code ${status}`), { response: { status, data, headers: {} } })
+    postHandler = async () => { throw httpError(400, { status: "failed", error: "E308", message: "pgMerchantId should not be empty" }) }
+    await assert.rejects(
+      payu.createDynamicQr({ txnid: "T5", amount: 499, bookingId: "b1", customer: {} }),
+      (error) => error.code === "PAYU_DBQR_NOT_ENABLED" && error.payu.errorCode === "E308",
+      "E308 on an HTTP error response is recognised",
+    )
+
+    // HTTP 500 keeps PayU's statusCode / referenceId / errorCode, sanitized.
+    const logged = []
+    const originalConsoleError = console.error
+    console.error = (...args) => logged.push(args)
+    postHandler = async () => {
+      throw httpError(500, {
+        metaData: { message: "Merchant Integration Exception occurred for 9876543210 a@b.in", referenceId: "ref123abc", statusCode: "EX158", txnStatus: "failed", unmappedStatus: "failed" },
+        result: null,
+      })
+    }
+    try {
+      await assert.rejects(
+        payu.createDynamicQr({ txnid: "T6", amount: 499, bookingId: "b1", customer: { phone: "9876543210" }, clientIp: "::ffff:203.0.113.9", deviceInfo: "okhttp/4.9" }),
+        (error) =>
+          error.code === "PAYU_QR_UNAVAILABLE" &&
+          /Merchant Integration Exception/.test(error.message) &&
+          /\(EX158\)/.test(error.message) &&
+          /ref123abc/.test(error.message) &&
+          error.payu.statusCode === "EX158" && error.payu.referenceId === "ref123abc",
+        "HTTP 500 preserves PayU diagnostics",
+      )
+    } finally {
+      console.error = originalConsoleError
+    }
+    const failLog = logged.find((args) => args[0] === "[PAYU_QR] Create QR failed")[1]
+    assert.strictEqual(failLog.status, 500)
+    assert.strictEqual(failLog.statusCode, "EX158")
+    assert.strictEqual(failLog.referenceId, "ref123abc")
+    assert.strictEqual(failLog.clientIpType, "ipv4_mapped")
+    assert.strictEqual(failLog.deviceInfoPresent, true)
+    const serialized = JSON.stringify(logged)
+    assert.ok(!/9876543210|a@b\.in|203\.0\.113\.9|testsalt|"hash"/.test(serialized), "logs carry no phone, email, IP, salt or hash")
+    assert.strictEqual(posts.at(-1).fields.s2s_client_ip, "203.0.113.9", "IPv4-mapped IPv6 is posted as plain IPv4")
+    assert.strictEqual(posts.at(-1).fields.hash, payu.paymentRequestHash(payu.getPayuConfig(), posts.at(-1).fields), "hash unchanged")
+
+    assert.strictEqual(payu.payuErrorDetails({ metaData: { referenceId: "202501081516542581" } }).referenceId, "202501081516542581", "numeric referenceId kept intact")
+    assert.strictEqual(payu.payuErrorDetails({ metaData: { referenceId: "a b@c" } }).referenceId, null, "non-id referenceId dropped")
+
+    // Client IP normalization.
+    assert.deepStrictEqual(payu.normalizeClientIp("::ffff:1.2.3.4"), { ip: "1.2.3.4", type: "ipv4_mapped" })
+    assert.deepStrictEqual(payu.normalizeClientIp("::FFFF:127.0.0.1"), { ip: "127.0.0.1", type: "ipv4_mapped_private" })
+    assert.deepStrictEqual(payu.normalizeClientIp("2405:201:abcd::1"), { ip: "2405:201:abcd::1", type: "ipv6" })
+    assert.deepStrictEqual(payu.normalizeClientIp("::1"), { ip: "::1", type: "ipv6_private" })
+    assert.deepStrictEqual(payu.normalizeClientIp("8.8.8.8"), { ip: "8.8.8.8", type: "ipv4" })
+    assert.deepStrictEqual(payu.normalizeClientIp("::ffff:999.1.1.1"), { ip: null, type: "invalid" })
+    assert.deepStrictEqual(payu.normalizeClientIp(undefined), { ip: null, type: "missing" })
+    postHandler = async () => ({ data: { result: { qrString: "upi://pay?pa=m@x&am=499.00" }, metaData: { txnStatus: "pending" } } })
+    await payu.createDynamicQr({ txnid: "T7", amount: 499, bookingId: "b1", customer: {}, clientIp: "2405:201:abcd::1" })
+    assert.strictEqual(posts.at(-1).fields.s2s_client_ip, "2405:201:abcd::1", "genuine IPv6 is preserved")
+    await payu.createDynamicQr({ txnid: "T8", amount: 499, bookingId: "b1", customer: {} })
+    assert.strictEqual(posts.at(-1).fields.s2s_client_ip, "127.0.0.1", "missing IP keeps the previous fallback")
   }
 
   // ── Cancel never hides a payment ──────────────────────────────────────────
