@@ -18,18 +18,9 @@ const NotificationModel = require("../models/Notification");
 const jwt = require("jsonwebtoken");
 const mongoose = require("mongoose");
 const { sendemails } = require("../helper/helper");
-const twilio = require("twilio");
 const { isDealerTestPhone, isDealerTestOtpValid } = require("../helper/playStoreTestAccounts");
 const { reserveOtpRequest, finalizeSuccessfulOtpRequest, releaseOtpReservation, getNormalizedPhone } = require("../helper/otpRateLimiter");
-
-function getTwilioClient() {
-  const accountSid = process.env.TWILIO_ACCOUNT_SID;
-  const authToken  = process.env.TWILIO_AUTH_TOKEN;
-  const verifySid  = process.env.TWILIO_VERIFY_SERVICE_SID;
-  if (!verifySid) throw new Error("[Twilio] TWILIO_VERIFY_SERVICE_SID is undefined — check .env on server");
-  if (!accountSid) throw new Error("[Twilio] TWILIO_ACCOUNT_SID is undefined — check .env on server");
-  return twilio(accountSid, authToken);
-}
+const { sendOtp: sendDiOtp, verifyOtp: verifyDiOtp } = require("../helper/diotp");
 
 async function sendOtp(req, res) {
   return res.status(410).json({
@@ -130,7 +121,7 @@ async function usersignin(req, res) {
 
     // Google Play Review Test Account
     // Do not remove without replacing the Play Store testing process.
-    // Fixed reviewer number: never hits Twilio, no OTP is actually sent — the
+    // Fixed reviewer number: no OTP is actually sent — the
     // app-side verify step accepts only the hardcoded OTP for this number.
     if (isDealerTestPhone(phone)) {
       return res.status(dealer.isNew ? 201 : 200).json({
@@ -145,7 +136,6 @@ async function usersignin(req, res) {
       });
     }
 
-    const verifySid = process.env.TWILIO_VERIFY_SERVICE_SID;
     const phoneNumber = getNormalizedPhone(phone);
 
     const reservation = await reserveOtpRequest(phoneNumber);
@@ -157,18 +147,19 @@ async function usersignin(req, res) {
       });
     }
 
-    const twilioClient = getTwilioClient();
     try {
-      const sendResult = await twilioClient.verify.v2
-        .services(verifySid)
-        .verifications
-        .create({ to: phoneNumber, channel: "sms" });
-
-      console.log("[dealerAuth/signin] Twilio send status:", sendResult.status, "| SID:", sendResult.sid);
-      await finalizeSuccessfulOtpRequest(phoneNumber);
-    } catch (twilioError) {
+      const sendResult = await sendDiOtp({
+        phone: phoneNumber,
+        role: "partner",
+        accountId: dealer._id,
+        purpose: "login",
+        idempotencyKey: req.headers["idempotency-key"],
+      });
+      if (sendResult.reused) await releaseOtpReservation(phoneNumber);
+      else await finalizeSuccessfulOtpRequest(phoneNumber);
+    } catch (otpError) {
       await releaseOtpReservation(phoneNumber);
-      throw twilioError;
+      throw otpError;
     }
 
     return res.status(dealer.isNew ? 201 : 200).json({
@@ -182,13 +173,12 @@ async function usersignin(req, res) {
       },
     });
   } catch (error) {
-    console.error("Login error:", error);
-    return res.status(500).json({
+    console.error("Login error:", error?.code || error?.name || "unknown");
+    const statusCode = error.statusCode === 429 ? 429 : error.statusCode === 400 ? 400 : 500;
+    return res.status(statusCode).json({
       success: false,
-      message: "Internal server error",
-      ...(process.env.NODE_ENV === "development"
-        ? { error: error.message }
-        : {}),
+      message: error.statusCode ? error.message : "Internal server error",
+      ...(process.env.NODE_ENV === "development" && error.statusCode ? { error: error.message } : {}),
     });
   }
 }
@@ -206,10 +196,10 @@ async function verifyOTP(req, res) {
 
     // Google Play Review Test Account
     // Do not remove without replacing the Play Store testing process.
-    // Fixed reviewer number: bypasses Twilio entirely and only ever succeeds
+    // Fixed reviewer number: bypasses the SMS provider entirely and only ever succeeds
     // for the exact hardcoded OTP below. The account is auto-created with
     // minimum fields if it doesn't already exist so reviewers never depend
-    // on prior app state. No SMS is sent and no Twilio quota is consumed
+    // on prior app state. No SMS is sent and no provider quota is consumed
     // for this number.
     let isTestAccountLogin = false;
     if (isDealerTestPhone(phone)) {
@@ -222,17 +212,25 @@ async function verifyOTP(req, res) {
       isTestAccountLogin = true;
     }
 
+    let dealer = null;
     if (!isTestAccountLogin) {
-      const verifySid = process.env.TWILIO_VERIFY_SERVICE_SID;
-      const phoneNumber = phone.trim().startsWith("+") ? phone.trim() : `+91${phone.trim()}`;
+      dealer = await Vendor.findOne({ phone });
+      if (!dealer) {
+        return res.status(401).json({
+          success: false,
+          message: "Incorrect OTP",
+        });
+      }
 
-      const twilioClient = getTwilioClient();
-      const verificationCheck = await twilioClient.verify.v2
-        .services(verifySid)
-        .verificationChecks
-        .create({ to: phoneNumber, code: otp });
+      const verification = await verifyDiOtp({
+        phone,
+        otp,
+        role: "partner",
+        accountId: dealer._id,
+        purpose: "login",
+      });
 
-      if (verificationCheck.status !== "approved") {
+      if (!verification.verified) {
         return res.status(401).json({
           success: false,
           message: "Incorrect OTP",
@@ -240,7 +238,7 @@ async function verifyOTP(req, res) {
       }
     }
 
-    const dealer = await Vendor.findOne({ phone });
+    if (!dealer) dealer = await Vendor.findOne({ phone });
 
     if (!dealer) {
       const newDealer = new Vendor({
@@ -318,7 +316,7 @@ async function verifyOTP(req, res) {
       },
     });
   } catch (error) {
-    console.error("OTP verification error:", error);
+    console.error("OTP verification error:", error?.code || error?.name || "unknown");
 
     if (error.code === 11000) {
       if (error.keyPattern && error.keyPattern.phone) {
