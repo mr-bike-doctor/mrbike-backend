@@ -438,8 +438,10 @@ const run = async () => {
     )
     const quickPaySigningString = `${JSON.stringify({
       amount: 500,
-      userToken: "dealer1",
-      phone: fields.phone,
+      // CheckoutPro 3.3.3 sources these two fields from its PayU Global Vault
+      // identity store. They can differ from the current merchant dealer.
+      userToken: "vault-session-token",
+      phone: "+91 9123456780",
       requestId: `${fields.txnid}${Date.now()}`,
       requestType: "quickpay",
       deviceId: "",
@@ -448,7 +450,21 @@ const run = async () => {
     assert.strictEqual(
       generate("quickPayEvent", quickPaySigningString, { hashType: null }),
       crypto.createHash("sha512").update(`${quickPaySigningString}testsalt`).digest("hex"),
-      "quickPayEvent accepts the SDK's empty device ID fallback while binding the payment fields to the session",
+      "quickPayEvent accepts the SDK-managed Vault identity while binding merchant credentials and payment fields to the session",
+    )
+    const anonymousQuickPaySigningString = `${JSON.stringify({
+      amount: 500,
+      userToken: "",
+      phone: "",
+      requestId: `${fields.txnid}${Date.now()}`,
+      requestType: "quickpay",
+      deviceId: "",
+      userCredential: "testkey:dealer1",
+    })}|${v2SigningDate}|`
+    assert.match(
+      generate("quickPayEvent", anonymousQuickPaySigningString, { hashType: null }),
+      /^[0-9a-f]{128}$/,
+      "quickPayEvent accepts the SDK's explicit non-logged-in Vault identity state",
     )
 
     // Lookup hash remains HMAC-SHA1 per PayU documentation, but the request
@@ -607,9 +623,14 @@ const run = async () => {
       "quickPayEvent rejects another transaction's request ID",
     )
     assert.throws(
-      () => generate("quickPayEvent", `${JSON.stringify({ amount: 500, userToken: "dealer1", phone: "9999999999", requestId: `${fields.txnid}${Date.now()}`, requestType: "quickpay", userCredential: "testkey:dealer1" })}|${v2SigningDate}|`, { hashType: null }),
+      () => generate("quickPayEvent", `${JSON.stringify({ amount: 500, userToken: "vault-session-token", phone: "not-a-phone", requestId: `${fields.txnid}${Date.now()}`, requestType: "quickpay", userCredential: "testkey:dealer1" })}|${v2SigningDate}|`, { hashType: null }),
       error => error.code === "PAYU_HASH_INVALID",
-      "quickPayEvent rejects a mismatched phone",
+      "quickPayEvent rejects a malformed SDK Vault phone",
+    )
+    assert.throws(
+      () => generate("quickPayEvent", `${JSON.stringify({ amount: 500, userToken: "vault-session-token", phone: "", requestId: `${fields.txnid}${Date.now()}`, requestType: "quickpay", userCredential: "testkey:dealer1" })}|${v2SigningDate}|`, { hashType: null }),
+      error => error.code === "PAYU_HASH_INVALID",
+      "quickPayEvent rejects an incomplete SDK Vault identity pair",
     )
     assert.throws(
       () => generate("quickPayEvent", `${JSON.stringify({

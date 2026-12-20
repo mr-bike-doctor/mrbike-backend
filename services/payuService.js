@@ -244,6 +244,30 @@ const sessionPhone = fields => {
 const matchesSessionPhone = (value, fields) =>
   typeof value === "string" && String(value).replace(/\D/g, "") === sessionPhone(fields)
 
+// CheckoutPro's quickPayEvent is built from PayU Global Vault's locally stored
+// identity, not from the merchant's payment phone/userToken. A user may be
+// logged in to Vault on this device (or not logged in at all), so validate the
+// SDK identity as a pair and keep the transaction's dealer binding in the
+// separately server-generated userCredential.
+const isValidQuickPayVaultPhone = value =>
+  typeof value === "string" &&
+  value.length <= 32 &&
+  /^\+?[0-9\s().-]+$/.test(value) &&
+  value.replace(/\D/g, "").length >= 10 &&
+  value.replace(/\D/g, "").length <= 15
+
+const isValidQuickPayVaultToken = value =>
+  typeof value === "string" &&
+  value.length <= 512 &&
+  value.trim() === value &&
+  !/[\u0000-\u001f\u007f]/.test(value)
+
+const quickPayVaultIdentityIsValid = (userToken, phone) => {
+  if (typeof userToken !== "string" || typeof phone !== "string") return false
+  if (userToken === "" || phone === "") return userToken === "" && phone === ""
+  return isValidQuickPayVaultToken(userToken) && isValidQuickPayVaultPhone(phone)
+}
+
 const hasOwn = (value, key) => Object.prototype.hasOwnProperty.call(value, key)
 
 const safeFieldType = value => {
@@ -431,8 +455,9 @@ const quickPayInputDiagnostics = (hashString, session, key) => {
   const unrecognizedFieldCount = countUnrecognizedFields(payload, allowedFields)
   if (unrecognizedFieldCount) addMismatch("unrecognized_fields")
   if (missingFields.includes("amount") || !amountMatchesSession(payload.amount, session.fields)) addMismatch("amount_mismatch")
-  if (String(payload.userToken) !== session.dealerId) addMismatch("dealer_token_mismatch")
-  if (!matchesSessionPhone(payload.phone, session.fields)) addMismatch("phone_mismatch")
+  if (!quickPayVaultIdentityIsValid(payload.userToken, payload.phone)) {
+    addMismatch("sdk_vault_identity_invalid")
+  }
 
   const transactionId = String(session.fields.txnid)
   const escapedTransactionId = transactionId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
