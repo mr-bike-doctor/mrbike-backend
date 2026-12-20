@@ -31,6 +31,47 @@ const isProduction = () => String(process.env.PAYU_ENV || "").toLowerCase() === 
 const getPaymentUrl = () =>
   isProduction() ? "https://secure.payu.in/_payment" : "https://test.payu.in/_payment"
 
+// CheckoutPro's environment must come from the exact PayU action URL, and the
+// action must agree with this server's configured merchant environment. This
+// also validates saved checkout URLs before a retry can reuse them.
+const getCheckoutProEnvironment = (action) => {
+  const rawAction = typeof action === "string" ? action : ""
+  let parsed
+  try {
+    if (!rawAction || rawAction !== rawAction.trim()) throw new Error("invalid URL")
+    parsed = new URL(rawAction)
+  } catch (_) {
+    throw qrError("Unsupported PayU checkout URL", "PAYU_CHECKOUT_URL_INVALID")
+  }
+
+  if (
+    parsed.protocol !== "https:" ||
+    parsed.username ||
+    parsed.password ||
+    parsed.port ||
+    parsed.pathname !== "/_payment" ||
+    parsed.search ||
+    parsed.hash
+  ) {
+    throw qrError("Unsupported PayU checkout URL", "PAYU_CHECKOUT_URL_INVALID")
+  }
+
+  let production
+  if (parsed.hostname === "secure.payu.in") {
+    production = true
+  } else if (parsed.hostname === "test.payu.in") {
+    production = false
+  } else {
+    throw qrError("Unsupported PayU checkout host", "PAYU_CHECKOUT_URL_INVALID")
+  }
+
+  if (production !== isProduction()) {
+    throw qrError("PayU checkout URL does not match the configured environment", "PAYU_CHECKOUT_ENVIRONMENT_MISMATCH")
+  }
+
+  return production ? "0" : "1"
+}
+
 const getPostServiceUrl = () =>
   isProduction()
     ? "https://info.payu.in/merchant/postservice.php?form=2"
@@ -1008,6 +1049,7 @@ module.exports = {
   PAYU_RESOURCE_DBQR,
   getPayuConfig,
   getCallbackBaseUrl,
+  getCheckoutProEnvironment,
   buildCheckoutRequest,
   buildCheckoutProParams,
   CHECKOUT_PRO_DYNAMIC_HASH_NAMES,

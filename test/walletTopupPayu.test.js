@@ -67,6 +67,61 @@ Payment.findById = async () => null
 Payment.updateOne = async () => ({ modifiedCount: 1 })
 
 const run = async () => {
+  // CheckoutPro environment follows a strictly parsed, supported PayU action
+  // URL and must match the server configuration, including persisted retries.
+  {
+    const originalEnv = process.env.PAYU_ENV
+    const fields = {
+      txnid: "WTOPENV",
+      amount: "1.00",
+      productinfo: "Wallet Topup",
+      firstname: "Shop One",
+      email: "dealer@example.test",
+      phone: "9876543210",
+      udf1: "dealer1",
+      surl: "https://api.mrbikedoctor.com/bikedoctor/payu/webhook",
+      furl: "https://api.mrbikedoctor.com/bikedoctor/payu/webhook",
+    }
+    try {
+      process.env.PAYU_ENV = "production"
+      const productionEnvironment = payu.getCheckoutProEnvironment("https://secure.payu.in/_payment")
+      assert.strictEqual(productionEnvironment, "0", "secure.payu.in maps to CheckoutPro production")
+      assert.strictEqual(
+        payu.buildCheckoutProParams({ fields, userId: "dealer1", production: productionEnvironment === "0" }).environment,
+        "0",
+      )
+      assert.throws(
+        () => payu.getCheckoutProEnvironment("https://test.payu.in/_payment"),
+        error => error.code === "PAYU_CHECKOUT_ENVIRONMENT_MISMATCH",
+        "test.payu.in is rejected while production is configured",
+      )
+
+      process.env.PAYU_ENV = "test"
+      assert.strictEqual(payu.getCheckoutProEnvironment("https://test.payu.in/_payment"), "1", "test.payu.in maps to CheckoutPro test")
+      assert.throws(
+        () => payu.getCheckoutProEnvironment("https://secure.payu.in/_payment"),
+        error => error.code === "PAYU_CHECKOUT_ENVIRONMENT_MISMATCH",
+        "secure.payu.in is rejected while test is configured",
+      )
+
+      for (const action of [
+        "not a URL",
+        "http://secure.payu.in/_payment",
+        "https://secure.payu.in.attacker.example/_payment",
+        "https://attacker.example/_payment",
+        "https://test.payu.in/other",
+      ]) {
+        assert.throws(
+          () => payu.getCheckoutProEnvironment(action),
+          error => error.code === "PAYU_CHECKOUT_URL_INVALID",
+          `unsupported PayU action is rejected: ${action}`,
+        )
+      }
+    } finally {
+      process.env.PAYU_ENV = originalEnv
+    }
+  }
+
   // Wallet checkout retries with one idempotency key reuse the same PayU
   // transaction id and hosted form, including concurrent-safe DB uniqueness.
   {
@@ -173,6 +228,22 @@ const run = async () => {
     const oldAppRetry = await invoke(500, false)
     assert.strictEqual(oldAppRetry.statusCode, 200, "older app builds without an idempotency header can reuse an active checkout")
     assert.strictEqual(oldAppRetry.body.order_id, first.body.order_id)
+
+    // A persisted test-mode checkout cannot be returned after configuration
+    // changes to production. The pending order and signed action remain intact.
+    const originalEnv = process.env.PAYU_ENV
+    const savedAction = rows.get(first.body.order_id).metadata.payu_checkout_action
+    try {
+      process.env.PAYU_ENV = "production"
+      const environmentMismatch = await invoke()
+      assert.strictEqual(environmentMismatch.statusCode, 409)
+      assert.strictEqual(environmentMismatch.body.code, "PAYU_CHECKOUT_ENVIRONMENT_MISMATCH")
+      assert.strictEqual(rows.get(first.body.order_id).order_status, "PENDING", "environment mismatch preserves pending status")
+      assert.strictEqual(rows.get(first.body.order_id).metadata.payu_checkout_action, savedAction, "environment mismatch preserves the persisted action")
+      assert.strictEqual(checkoutBuildCount, 1, "environment mismatch does not regenerate the pending checkout")
+    } finally {
+      process.env.PAYU_ENV = originalEnv
+    }
 
     const mismatch = await invoke(501)
     assert.strictEqual(mismatch.statusCode, 409, "a reused key cannot silently change the deposit amount")

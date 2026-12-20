@@ -773,6 +773,16 @@ const createOrderForAdd = async (req, res) => {
         }
         const reused = Boolean(existing);
         const callbackUrl = `${payu.getCallbackBaseUrl()}${TOPUP_CALLBACK_PATH}`;
+        const hasStoredCheckoutFields = Boolean(existing?.metadata?.payu_checkout_fields);
+        const hasStoredCheckoutAction = Boolean(existing?.metadata?.payu_checkout_action);
+        if (existing && hasStoredCheckoutFields !== hasStoredCheckoutAction) {
+            return res.status(409).json({
+                success: false,
+                code: "PAYU_CHECKOUT_URL_INVALID",
+                order_id: existing.orderId,
+                message: "This PayU checkout is unavailable for the configured payment environment. Please contact support.",
+            });
+        }
         let checkout = existing?.metadata?.payu_checkout_fields && existing?.metadata?.payu_checkout_action
             ? { action: existing.metadata.payu_checkout_action, fields: existing.metadata.payu_checkout_fields }
             : null;
@@ -790,6 +800,21 @@ const createOrderForAdd = async (req, res) => {
                 udf1: dealer._id.toString(),
                 surl: callbackUrl,
                 furl: callbackUrl,
+            });
+        }
+
+        let checkoutProEnvironment;
+        try {
+            checkoutProEnvironment = payu.getCheckoutProEnvironment(checkout.action);
+        } catch (error) {
+            // A persisted pending checkout may outlive a merchant environment
+            // change. Keep that transaction intact, but never return an action
+            // or CheckoutPro environment that conflicts with current config.
+            return res.status(409).json({
+                success: false,
+                code: error?.code || "PAYU_CHECKOUT_URL_INVALID",
+                order_id: existing?.orderId || orderId,
+                message: "This PayU checkout is unavailable for the configured payment environment. Please contact support.",
             });
         }
 
@@ -838,10 +863,24 @@ const createOrderForAdd = async (req, res) => {
             };
         }
 
+        try {
+            // Recheck the final persisted value as a duplicate-key race can
+            // discover a checkout created by another request after the first
+            // validation above.
+            checkoutProEnvironment = payu.getCheckoutProEnvironment(checkout.action);
+        } catch (error) {
+            return res.status(409).json({
+                success: false,
+                code: error?.code || "PAYU_CHECKOUT_URL_INVALID",
+                order_id: existing?.orderId || orderId,
+                message: "This PayU checkout is unavailable for the configured payment environment. Please contact support.",
+            });
+        }
+
         const checkoutPro = payu.buildCheckoutProParams({
             fields: checkout.fields,
             userId: dealer._id.toString(),
-            production: /(^|\.)secure\.payu\.in\//i.test(checkout.action),
+            production: checkoutProEnvironment === "0",
         });
 
         const orderAgeMs = Date.now() - new Date(existing.createdAt || existing.metadata?.created_at || Date.now()).getTime();
