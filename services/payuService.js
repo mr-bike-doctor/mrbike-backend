@@ -59,25 +59,25 @@ const sha512 = (value) => crypto.createHash("sha512").update(value).digest("hex"
 // PayU hashes the amount exactly as it was posted, so it is formatted once.
 const formatAmount = (amount) => Number(amount).toFixed(2)
 
+const paymentRequestHashString = ({ key }, p) =>
+  [
+    key,
+    p.txnid,
+    p.amount,
+    p.productinfo,
+    p.firstname,
+    p.email,
+    p.udf1 || "",
+    p.udf2 || "",
+    p.udf3 || "",
+    p.udf4 || "",
+    p.udf5 || "",
+    "", "", "", "", "",
+  ].join("|") + "|"
+
 // sha512(key|txnid|amount|productinfo|firstname|email|udf1|udf2|udf3|udf4|udf5||||||SALT)
-const paymentRequestHash = ({ key, salt }, p) =>
-  sha512(
-    [
-      key,
-      p.txnid,
-      p.amount,
-      p.productinfo,
-      p.firstname,
-      p.email,
-      p.udf1 || "",
-      p.udf2 || "",
-      p.udf3 || "",
-      p.udf4 || "",
-      p.udf5 || "",
-      "", "", "", "", "",
-      salt,
-    ].join("|"),
-  )
+const paymentRequestHash = (config, p) =>
+  sha512(`${paymentRequestHashString(config, p)}${config.salt}`)
 
 // CheckoutPro keeps merchant-salt hashing on the server. These static hashes
 // are returned with one pending wallet order; the dynamic callback below is
@@ -125,11 +125,125 @@ const CHECKOUT_PRO_DYNAMIC_HASH_NAMES = new Set([
   "get_eligible_payment_options",
   "validateVPA",
   "get_checkout_details",
+  // Official docs use the spaced alias; Android CheckoutPro 3.3.3 emits
+  // lookup_api_hash from PayUCheckoutProConstants.CP_LOOKUP_API_HASH.
   "lookup api hash",
+  "lookup_api_hash",
   "checkBalanceApiHash",
+  "check_balance",
+  // Names emitted directly by the installed Android CheckoutPro SDK when a
+  // static hash is absent and it calls the merchant generateHash callback.
+  "payment_source",
+  "payment_related_details_for_mobile_sdk",
+  "vas_for_mobile_sdk",
 ])
 
-const generateCheckoutProDynamicHash = ({ hashName, hashString, hashType, postSalt }) => {
+const checkoutProHashError = (message = "Invalid CheckoutPro hash request") =>
+  qrError(message, "PAYU_HASH_INVALID")
+
+const isPlainObject = value => value != null && typeof value === "object" && !Array.isArray(value)
+
+const getCheckoutProHashSession = ({ payment, dealerId }, key) => {
+  const fields = payment?.metadata?.payu_checkout_fields
+  const storedDealerId = payment?.dealer_id == null ? "" : String(payment.dealer_id)
+  const requestedDealerId = dealerId == null ? "" : String(dealerId)
+  const amount = Number(payment?.orderAmount)
+  if (
+    !fields ||
+    !isPlainObject(fields) ||
+    !requestedDealerId ||
+    storedDealerId !== requestedDealerId ||
+    payment?.payment_type !== "WALLET_TOPUP" ||
+    payment?.order_status !== "PENDING" ||
+    payment?.metadata?.gateway !== PAYU_GATEWAY ||
+    String(payment?.orderId || "") === "" ||
+    String(fields.key || "") !== key ||
+    String(fields.txnid || "") !== String(payment?.orderId || "") ||
+    !Number.isFinite(amount) ||
+    !Number.isFinite(Number(fields.amount)) ||
+    Number(fields.amount).toFixed(2) !== amount.toFixed(2) ||
+    String(fields.productinfo || "") !== "Wallet Topup" ||
+    String(fields.udf1 || "") !== requestedDealerId
+  ) {
+    throw checkoutProHashError("Invalid CheckoutPro payment session")
+  }
+  return { fields, dealerId: requestedDealerId, payment }
+}
+
+const parseCommandHashString = (hashString, key, command) => {
+  const prefix = `${key}|${command}|`
+  if (!hashString.startsWith(prefix) || !hashString.endsWith("|")) return null
+  return hashString.slice(prefix.length, -1)
+}
+
+const isValidVpa = value =>
+  typeof value === "string" && /^[A-Za-z0-9._-]{2,64}@[A-Za-z0-9.-]{2,64}$/.test(value)
+
+const matchesCheckoutProHashSession = ({ hashName, hashString, session, key }) => {
+  const { fields, dealerId, payment } = session
+  const userCredential = `${key}:${dealerId}`
+  const serverOwnedDynamicInputs = payment?.metadata?.payu_checkout_dynamic_hash_inputs;
+  if (isPlainObject(serverOwnedDynamicInputs) && serverOwnedDynamicInputs[hashName]) {
+    return serverOwnedDynamicInputs[hashName] === hashString
+  }
+
+  if (hashName === "payment_source") {
+    return hashString === paymentRequestHashString({ key }, fields)
+  }
+  if (hashName === "payment_related_details_for_mobile_sdk") {
+    return hashString === `${key}|payment_related_details_for_mobile_sdk|${userCredential}|`
+  }
+  if (hashName === "vas_for_mobile_sdk") {
+    return hashString === `${key}|vas_for_mobile_sdk|default|`
+  }
+
+  const var1 = parseCommandHashString(hashString, key, hashName)
+  if (var1 == null) return false
+  if (hashName === "getBinInfo") {
+    return /^(?:default|[0-9]{6})$/.test(var1)
+  }
+  if (hashName === "validateVPA") return isValidVpa(var1)
+
+  if (hashName === "get_eligible_payment_options") {
+    let params
+    try {
+      params = JSON.parse(var1)
+    } catch (_) {
+      return false
+    }
+    const phoneDigits = String(fields.phone || "").replace(/\D/g, "")
+    const expected = {
+      amount: String(fields.amount),
+      txnid: String(fields.txnid),
+      mobile_number: phoneDigits.slice(-10) || "9999999999",
+      first_name: String(fields.firstname || ""),
+      bankCode: "OLAM",
+      email: String(fields.email || ""),
+      last_name: "",
+    }
+    return isPlainObject(params) &&
+      Object.keys(params).length === Object.keys(expected).length &&
+      Object.entries(expected).every(([name, value]) => params[name] === value)
+  }
+
+  // Checkout details, balance checks, and MCP lookup have no input in this
+  // top-up flow unless the server persisted that exact string above.
+  return false
+}
+
+const calculateCheckoutProDynamicHash = ({ hashName, hashString, hashType, postSalt, salt }) => {
+  if (hashType === "V2") {
+    return crypto.createHmac("sha256", salt).update(hashString).digest("hex")
+  }
+  if (hashName === "lookup api hash" || hashName === "lookup_api_hash") {
+    return crypto.createHmac("sha1", salt).update(hashString).digest("hex")
+  }
+  // CheckoutPro's callback string already includes its final pipe delimiter
+  // where required; PayU specifies direct concatenation of salt and postSalt.
+  return sha512(`${hashString}${salt}${postSalt || ""}`)
+}
+
+const generateCheckoutProDynamicHash = ({ hashName, hashString, hashType, postSalt, payment, dealerId }) => {
   const config = getPayuConfig()
   if (!config) throw qrError("PayU is not configured", "PAYU_NOT_CONFIGURED")
   if (!CHECKOUT_PRO_DYNAMIC_HASH_NAMES.has(hashName)) {
@@ -138,22 +252,28 @@ const generateCheckoutProDynamicHash = ({ hashName, hashString, hashType, postSa
   if (typeof hashString !== "string" || !hashString.length || hashString.length > 4096) {
     throw qrError("Invalid CheckoutPro hash request", "PAYU_HASH_INVALID")
   }
-  if (hashType != null && hashType !== "V2") {
+  // PayU can explicitly label the standard SHA-512 path as V1. Treating V1
+  // as an unsupported type rejects normal CheckoutPro callbacks even though
+  // its signing formula is the same as an omitted hashType.
+  if (hashType != null && hashType !== "V1" && hashType !== "V2") {
     throw qrError("Unsupported CheckoutPro hash type", "PAYU_HASH_INVALID")
   }
   if (postSalt != null && (typeof postSalt !== "string" || postSalt.length > 256)) {
     throw qrError("Invalid CheckoutPro post-salt", "PAYU_HASH_INVALID")
   }
 
-  if (hashType === "V2") {
-    return crypto.createHmac("sha256", config.salt).update(hashString).digest("hex")
+  const session = getCheckoutProHashSession({ payment, dealerId }, config.key)
+  const expectedPostSalt = payment.metadata?.payu_checkout_post_salt
+  if (postSalt != null && postSalt !== "" && postSalt !== String(expectedPostSalt || "")) {
+    throw checkoutProHashError("CheckoutPro post-salt does not match payment session")
   }
-  if (hashName === "lookup api hash") {
-    return crypto.createHmac("sha1", config.salt).update(hashString).digest("hex")
+  if (expectedPostSalt && postSalt !== expectedPostSalt) {
+    throw checkoutProHashError("CheckoutPro post-salt does not match payment session")
   }
-  // CheckoutPro's callback string already includes its final pipe delimiter
-  // where required; PayU specifies direct concatenation of salt and postSalt.
-  return sha512(`${hashString}${config.salt}${postSalt || ""}`)
+  if (!matchesCheckoutProHashSession({ hashName, hashString, session, key: config.key })) {
+    throw checkoutProHashError("CheckoutPro hash does not match payment session")
+  }
+  return calculateCheckoutProDynamicHash({ hashName, hashString, hashType, postSalt, salt: config.salt })
 }
 
 // sha512(key|command|var1|salt)

@@ -519,13 +519,26 @@ const generateWalletTopupCheckoutProHash = async (req, res) => {
             hashString: req.body?.hashString,
             hashType: req.body?.hashType,
             postSalt: req.body?.postSalt,
+            payment,
+            dealerId: req.dealer_id,
         });
         return res.status(200).json({ success: true, hash });
     } catch (error) {
         const clientError = ["PAYU_HASH_UNSUPPORTED", "PAYU_HASH_INVALID", "PAYU_NOT_CONFIGURED"].includes(error.code);
+        // Hash protocol metadata only. Never record the string being signed,
+        // post-salt, credentials, hash result, or customer/payment details.
+        const safeToken = (value) => typeof value === "string" && /^[A-Za-z0-9_ -]{1,64}$/.test(value)
+            ? value
+            : value == null ? null : "invalid";
+        const code = error.code || "PAYU_HASH_FAILED";
+        console.warn("[PAYU_CHECKOUT_PRO_HASH] rejected", {
+            code,
+            hashName: safeToken(req.body?.hashName),
+            hashType: safeToken(req.body?.hashType),
+        });
         return res.status(clientError ? 400 : 500).json({
             success: false,
-            code: error.code || "PAYU_HASH_FAILED",
+            code,
             message: clientError ? error.message : "Unable to generate CheckoutPro hash",
         });
     }

@@ -303,10 +303,37 @@ const run = async () => {
     process.env.PAYU_ENV = originalEnv
   }
 
-  // CheckoutPro dynamic hash generation follows PayU's SHA-512 and V2 HMAC
-  // rules, and the HTTP handler scopes requests to an owned pending order.
+  // CheckoutPro dynamic callbacks are authenticated against the persisted
+  // wallet session. Hash names and formulas follow the installed Android SDK
+  // and PayU docs; mutable client strings cannot mint arbitrary hashes.
   {
-    const hashString = "testkey|validateVPA|user@upi|"
+    const fields = {
+      key: "testkey",
+      txnid: "WTOPHASH",
+      amount: "500.00",
+      productinfo: "Wallet Topup",
+      firstname: "Shop Co",
+      email: "dealer@example.test",
+      phone: "9876543210",
+      udf1: "dealer1",
+      udf2: "",
+      udf3: "",
+      udf4: "",
+      udf5: "",
+    }
+    const pending = topup({
+      orderId: "WTOPHASH",
+      dealer_id: "dealer1",
+      metadata: { gateway: "PAYU", payu_checkout_fields: fields },
+    })
+    const generate = (hashName, hashString, overrides = {}) =>
+      payu.generateCheckoutProDynamicHash({
+        hashName,
+        hashString,
+        payment: pending,
+        dealerId: "dealer1",
+        ...overrides,
+      })
     const hashRoute = paymentRouter.stack.find(layer => layer.route?.path === "/wallet-topups/:orderId/checkoutpro/hash")?.route
     assert.ok(hashRoute, "CheckoutPro hash route is registered")
     assert.strictEqual(hashRoute.methods.post, true)
@@ -326,31 +353,197 @@ const run = async () => {
       null,
       "the hash route uses the authenticated actor-keyed payment limiter",
     )
+
+    const paymentSourceHashString = [
+      fields.key, fields.txnid, fields.amount, fields.productinfo,
+      fields.firstname, fields.email, fields.udf1, fields.udf2,
+      fields.udf3, fields.udf4, fields.udf5,
+      "", "", "", "", "",
+    ].join("|") + "|"
     assert.strictEqual(
-      payu.generateCheckoutProDynamicHash({ hashName: "validateVPA", hashString }),
-      crypto.createHash("sha512").update(`${hashString}testsalt`).digest("hex"),
+      generate("payment_source", paymentSourceHashString),
+      crypto.createHash("sha512").update(`${paymentSourceHashString}testsalt`).digest("hex"),
+      "payment_source binds the exact stored PayU payment fields",
     )
     assert.strictEqual(
-      payu.generateCheckoutProDynamicHash({ hashName: "getBinInfo", hashString, hashType: "V2" }),
-      crypto.createHmac("sha256", "testsalt").update(hashString).digest("hex"),
+      generate("payment_related_details_for_mobile_sdk", "testkey|payment_related_details_for_mobile_sdk|testkey:dealer1|", { hashType: "V1" }),
+      crypto.createHash("sha512").update("testkey|payment_related_details_for_mobile_sdk|testkey:dealer1|testsalt").digest("hex"),
+      "explicit V1 callbacks use the documented SHA-512 formula",
     )
     assert.strictEqual(
-      payu.generateCheckoutProDynamicHash({ hashName: "lookup api hash", hashString }),
-      crypto.createHmac("sha1", "testsalt").update(hashString).digest("hex"),
+      generate("vas_for_mobile_sdk", "testkey|vas_for_mobile_sdk|default|", { hashType: "V2" }),
+      crypto.createHmac("sha256", "testsalt").update("testkey|vas_for_mobile_sdk|default|").digest("hex"),
+      "V2 callbacks use HMAC-SHA256 with the merchant salt as key",
     )
+    assert.strictEqual(
+      generate("getBinInfo", "testkey|getBinInfo|411111|"),
+      crypto.createHash("sha512").update("testkey|getBinInfo|411111|testsalt").digest("hex"),
+      "getBinInfo validates its command and six-digit BIN parameter",
+    )
+    assert.strictEqual(
+      generate("validateVPA", "testkey|validateVPA|dealer@upi|"),
+      crypto.createHash("sha512").update("testkey|validateVPA|dealer@upi|testsalt").digest("hex"),
+      "validateVPA validates the SDK command and VPA format",
+    )
+    const eligibility = JSON.stringify({
+      amount: fields.amount,
+      txnid: fields.txnid,
+      mobile_number: fields.phone,
+      first_name: fields.firstname,
+      bankCode: "OLAM",
+      email: fields.email,
+      last_name: "",
+    })
+    const eligibilityHashString = `testkey|get_eligible_payment_options|${eligibility}|`
+    assert.strictEqual(
+      generate("get_eligible_payment_options", eligibilityHashString),
+      crypto.createHash("sha512").update(`${eligibilityHashString}testsalt`).digest("hex"),
+      "OlaMoney eligibility parameters match the stored payment session",
+    )
+
+    // Lookup hash remains HMAC-SHA1 per PayU documentation, but the request
+    // string must first have been recorded by the server with this order.
+    const lookupHashString = "testkey|lookup_api_hash|server-owned-lookup-request"
+    const lookupPayment = topup({
+      ...pending,
+      metadata: {
+        ...pending.metadata,
+        payu_checkout_dynamic_hash_inputs: {
+          lookup_api_hash: lookupHashString,
+          "lookup api hash": "testkey|lookup api hash|server-owned-lookup-request",
+        },
+      },
+    })
+    assert.strictEqual(
+      payu.generateCheckoutProDynamicHash({
+        hashName: "lookup_api_hash", hashString: lookupHashString, payment: lookupPayment, dealerId: "dealer1",
+      }),
+      crypto.createHmac("sha1", "testsalt").update(lookupHashString).digest("hex"),
+      "installed SDK lookup_api_hash preserves PayU's HMAC-SHA1 formula",
+    )
+    assert.strictEqual(
+      payu.generateCheckoutProDynamicHash({
+        hashName: "lookup api hash",
+        hashString: "testkey|lookup api hash|server-owned-lookup-request",
+        payment: lookupPayment,
+        dealerId: "dealer1",
+      }),
+      crypto.createHmac("sha1", "testsalt").update("testkey|lookup api hash|server-owned-lookup-request").digest("hex"),
+      "documented lookup alias retains HMAC-SHA1",
+    )
+    const optionalHashInputs = {
+      get_checkout_details: "testkey|get_checkout_details|server-owned-session-details|",
+      check_balance: "testkey|check_balance|server-owned-session-balance",
+      checkBalanceApiHash: "testkey|checkBalanceApiHash|server-owned-session-balance",
+    }
+    const optionalHashPayment = topup({
+      ...pending,
+      metadata: { ...pending.metadata, payu_checkout_dynamic_hash_inputs: optionalHashInputs },
+    })
+    for (const [hashName, hashString] of Object.entries(optionalHashInputs)) {
+      assert.strictEqual(
+        payu.generateCheckoutProDynamicHash({ hashName, hashString, payment: optionalHashPayment, dealerId: "dealer1" }),
+        crypto.createHash("sha512").update(`${hashString}testsalt`).digest("hex"),
+        `${hashName} requires the exact server-owned request string`,
+      )
+    }
+    const sessionPostSaltPayment = topup({
+      ...pending,
+      metadata: { ...pending.metadata, payu_checkout_post_salt: "charge-data" },
+    })
+    assert.strictEqual(
+      payu.generateCheckoutProDynamicHash({
+        hashName: "payment_source",
+        hashString: paymentSourceHashString,
+        hashType: "V1",
+        postSalt: "charge-data",
+        payment: sessionPostSaltPayment,
+        dealerId: "dealer1",
+      }),
+      crypto.createHash("sha512").update(`${paymentSourceHashString}testsaltcharge-data`).digest("hex"),
+      "documented postSalt is appended only when the payment session owns it",
+    )
+
     assert.throws(
-      () => payu.generateCheckoutProDynamicHash({ hashName: "payment", hashString }),
+      () => generate("payment", paymentSourceHashString),
       error => error.code === "PAYU_HASH_UNSUPPORTED",
-      "dynamic callback cannot be used to mint another payment hash",
+      "payment is a static additional parameter, not a dynamic callback name",
     )
     assert.throws(
-      () => payu.generateCheckoutProDynamicHash({ hashName: "validateVPA", hashString, hashType: "V1" }),
+      () => generate("validateVPA", "testkey|validateVPA|dealer@upi|", { hashType: "V3" }),
       error => error.code === "PAYU_HASH_INVALID",
-      "only the documented V2 hash type is accepted",
+      "unknown hash types remain rejected",
+    )
+    assert.throws(
+      () => generate("validateVPA", "testkey|validateVPA|not-a-vpa|"),
+      error => error.code === "PAYU_HASH_INVALID",
+      "malformed VPA payloads are rejected",
+    )
+    assert.throws(
+      () => generate("getBinInfo", "testkey|getBinInfo|4111111|"),
+      error => error.code === "PAYU_HASH_INVALID",
+      "malformed BIN payloads are rejected",
+    )
+    const wrongEligibility = JSON.stringify({
+      amount: "1.00", txnid: fields.txnid, mobile_number: fields.phone,
+      first_name: fields.firstname, bankCode: "OLAM", email: fields.email, last_name: "",
+    })
+    assert.throws(
+      () => generate("get_eligible_payment_options", `testkey|get_eligible_payment_options|${wrongEligibility}|`),
+      error => error.code === "PAYU_HASH_INVALID",
+      "client-selected eligibility amounts are not signed",
+    )
+    assert.throws(
+      () => generate("get_checkout_details", "testkey|get_checkout_details|client-controlled|"),
+      error => error.code === "PAYU_HASH_INVALID",
+      "optional checkout details require an exact server-owned hash input",
+    )
+    assert.throws(
+      () => generate("lookup_api_hash", "testkey|lookup_api_hash|client-controlled"),
+      error => error.code === "PAYU_HASH_INVALID",
+      "client-provided MCP lookup payloads cannot be signed",
+    )
+    assert.throws(
+      () => generate("payment_source", paymentSourceHashString.replace("WTOPHASH", "OTHERORDER")),
+      error => error.code === "PAYU_HASH_INVALID",
+      "payment hash fields must match the stored order",
+    )
+    assert.throws(
+      () => payu.generateCheckoutProDynamicHash({
+        hashName: "payment_related_details_for_mobile_sdk",
+        hashString: "testkey|payment_related_details_for_mobile_sdk|testkey:dealer2|",
+        payment: pending,
+        dealerId: "dealer1",
+      }),
+      error => error.code === "PAYU_HASH_INVALID",
+      "mobile payment details are bound to the authenticated dealer",
+    )
+    assert.throws(
+      () => generate("vas_for_mobile_sdk", "testkey|vas_for_mobile_sdk|merchant-selected|"),
+      error => error.code === "PAYU_HASH_INVALID",
+      "VAS command parameters are fixed to PayU's default session value",
+    )
+    assert.throws(
+      () => generate("validateVPA", "testkey|validateVPA|dealer@upi|", { postSalt: "attacker-controlled" }),
+      error => error.code === "PAYU_HASH_INVALID",
+      "postSalt must match the server-owned payment session",
+    )
+    assert.throws(
+      () => payu.generateCheckoutProDynamicHash({
+        hashName: "payment_source",
+        hashString: paymentSourceHashString,
+        dealerId: "dealer1",
+      }),
+      error => error.code === "PAYU_HASH_INVALID",
+      "a hash request without a persisted payment session is rejected",
+    )
+    assert.throws(
+      () => generate("unknown-operation", "testkey|unknown-operation|payload|"),
+      error => error.code === "PAYU_HASH_UNSUPPORTED",
+      "arbitrary operation names cannot use the merchant salt",
     )
 
     const originalFindOne = Payment.findOne
-    const pending = topup({ orderId: "WTOPHASH", dealer_id: "dealer1" })
     Payment.findOne = async filter => {
       assert.strictEqual(filter.orderId, "WTOPHASH")
       assert.strictEqual(filter.payment_type, "WALLET_TOPUP")
@@ -365,11 +558,52 @@ const run = async () => {
     }
     await generateWalletTopupCheckoutProHash({
       params: { orderId: "WTOPHASH" }, dealer_id: "dealer1",
-      body: { hashName: "validateVPA", hashString },
+      body: { hashName: "validateVPA", hashString: "testkey|validateVPA|dealer@upi|", hashType: "V1" },
     }, response)
     assert.strictEqual(response.statusCode, 200)
-    assert.strictEqual(response.body.hash, crypto.createHash("sha512").update(`${hashString}testsalt`).digest("hex"))
+    assert.strictEqual(response.body.hash, crypto.createHash("sha512").update("testkey|validateVPA|dealer@upi|testsalt").digest("hex"))
     assert.ok(!JSON.stringify(response.body).includes("testsalt"), "dynamic hash response does not expose the merchant salt")
+
+    const oldWarn = console.warn
+    const warnings = []
+    console.warn = (...args) => warnings.push(args)
+    const malicious = {
+      statusCode: 200,
+      status(code) { this.statusCode = code; return this },
+      json(body) { this.body = body; return this },
+    }
+    const maliciousPayload = "testkey|validateVPA|dealer-private@example.test|"
+    await generateWalletTopupCheckoutProHash({
+      params: { orderId: "WTOPHASH" }, dealer_id: "dealer1",
+      body: { hashName: "validateVPA", hashString: maliciousPayload, hashType: "V1", postSalt: "sensitive-post-salt" },
+    }, malicious)
+    console.warn = oldWarn
+    assert.strictEqual(malicious.statusCode, 400, "malicious callback parameters are rejected")
+    assert.deepStrictEqual(Object.keys(warnings[0][1]).sort(), ["code", "hashName", "hashType"])
+    assert.strictEqual(warnings[0][1].code, "PAYU_HASH_INVALID")
+    assert.strictEqual(warnings[0][1].hashName, "validateVPA")
+    assert.strictEqual(warnings[0][1].hashType, "V1")
+    assert.ok(!JSON.stringify(warnings).includes(maliciousPayload), "diagnostics never include raw hashString")
+    assert.ok(!JSON.stringify(warnings).includes("sensitive-post-salt"), "diagnostics never include postSalt")
+
+    for (const [hashName, hashString] of [
+      ["payment_source", paymentSourceHashString],
+      ["payment_related_details_for_mobile_sdk", "testkey|payment_related_details_for_mobile_sdk|testkey:dealer1|"],
+      ["vas_for_mobile_sdk", "testkey|vas_for_mobile_sdk|default|"],
+    ]) {
+      const callbackResponse = {
+        statusCode: 200,
+        status(code) { this.statusCode = code; return this },
+        json(body) { this.body = body; return this },
+      }
+      await generateWalletTopupCheckoutProHash({
+        params: { orderId: "WTOPHASH" }, dealer_id: "dealer1",
+        body: { hashName, hashString },
+      }, callbackResponse)
+      assert.strictEqual(callbackResponse.statusCode, 200, `${hashName} callback is accepted for the owning pending session`)
+      assert.ok(/^[0-9a-f]{128}$/.test(callbackResponse.body.hash), `${hashName} callback returns a SHA-512 hash`)
+    }
+
     const foreignOwner = {
       statusCode: 200,
       status(code) { this.statusCode = code; return this },
@@ -377,7 +611,7 @@ const run = async () => {
     }
     await generateWalletTopupCheckoutProHash({
       params: { orderId: "WTOPHASH" }, dealer_id: "dealer2",
-      body: { hashName: "validateVPA", hashString },
+      body: { hashName: "validateVPA", hashString: "testkey|validateVPA|dealer@upi|" },
     }, foreignOwner)
     assert.strictEqual(foreignOwner.statusCode, 404, "a dealer cannot request hashes for another dealer's order")
     pending.order_status = "SUCCESS"
@@ -388,7 +622,7 @@ const run = async () => {
     }
     await generateWalletTopupCheckoutProHash({
       params: { orderId: "WTOPHASH" }, dealer_id: "dealer1",
-      body: { hashName: "validateVPA", hashString },
+      body: { hashName: "validateVPA", hashString: "testkey|validateVPA|dealer@upi|" },
     }, closed)
     assert.strictEqual(closed.statusCode, 404, "completed orders cannot request more hashes")
     Payment.findOne = originalFindOne
