@@ -527,8 +527,9 @@ const generateWalletTopupCheckoutProHash = async (req, res) => {
         return res.status(200).json({ success: true, hash });
     } catch (error) {
         const clientError = ["PAYU_HASH_UNSUPPORTED", "PAYU_HASH_INVALID", "PAYU_NOT_CONFIGURED"].includes(error.code);
-        // Hash protocol metadata only. Never record the string being signed,
-        // post-salt, credentials, hash result, or customer/payment details.
+        // Hash protocol metadata and schema shape only. The service attaches
+        // field names/types, missing-field names, and fixed mismatch enums;
+        // never record signed strings, values, salts, credentials, or PII.
         const safeHashName = value => value == null
             ? null
             : payu.CHECKOUT_PRO_SDK_HASH_NAMES.has(value) ? value : "unknown";
@@ -537,11 +538,49 @@ const generateWalletTopupCheckoutProHash = async (req, res) => {
         const code = safeCodes.has(error.code) ? error.code : "PAYU_HASH_FAILED";
         const safeReasons = new Set([...Object.values(payu.CHECKOUT_PRO_HASH_REASONS), "PAYU_NOT_CONFIGURED", "HASH_INTERNAL_ERROR"]);
         const reasonCode = safeReasons.has(error.reasonCode) ? error.reasonCode : "HASH_INTERNAL_ERROR";
+        const safeInputFieldNames = new Set([
+            "payload", "requestId", "transactionDetails", "customerDetails", "useCase", "isSITxn",
+            "filters", "si_details", "freeTrial", "transactionDetails.amount", "transactionDetails.txnId",
+            "transactionDetails.txnid", "transactionDetails.source", "transactionDetails.pre_authorize",
+            "transactionDetails.additional_charges", "transactionDetails.percentage_additional_charges",
+            "customerDetails.mobile", "customerDetails.ifscCodes", "amount", "userToken", "phone",
+            "requestType", "deviceId", "userCredential", "getAdditionalCharges", "getTaxSpecification",
+            "checkDownStatus", "getOfferDetails", "getExtendedPaymentDetails", "checkCustomerEligibility",
+            "getMerchantDetails", "getPaymentDetailsWithExtraFields", "getSdkDetails",
+        ]);
+        const safeFieldTypes = new Set(["string", "number", "boolean", "object", "array", "null", "invalid_json", "invalid_v2_envelope"]);
+        const safeMismatchReasons = new Set([
+            "payload_invalid_json", "payload_not_object", "unrecognized_root_fields", "request_id_invalid",
+            "transaction_details_not_object", "unrecognized_transaction_fields", "amount_mismatch",
+            "transaction_id_mismatch", "source_mismatch", "customer_details_not_object",
+            "unrecognized_customer_fields", "customer_phone_mismatch", "ifsc_codes_shape_mismatch",
+            "use_case_not_object", "unrecognized_use_case_fields", "use_case_value_type_mismatch",
+            "si_transaction_flag_mismatch", "v2_envelope_invalid", "unrecognized_fields",
+            "dealer_token_mismatch", "phone_mismatch", "request_id_mismatch", "request_type_mismatch",
+            "user_credential_mismatch", "device_id_format_mismatch",
+        ]);
+        const rawInputDiagnostics = error.inputDiagnostics;
+        const safeInputDiagnostics = rawInputDiagnostics && typeof rawInputDiagnostics === "object" ? {
+            fieldTypes: rawInputDiagnostics.fieldTypes && typeof rawInputDiagnostics.fieldTypes === "object"
+                ? Object.fromEntries(Object.entries(rawInputDiagnostics.fieldTypes).filter(([field, type]) =>
+                    safeInputFieldNames.has(field) && safeFieldTypes.has(type)))
+                : {},
+            missingFields: Array.isArray(rawInputDiagnostics.missingFields)
+                ? [...new Set(rawInputDiagnostics.missingFields.filter(field => safeInputFieldNames.has(field)))].slice(0, 32)
+                : [],
+            unrecognizedFieldCount: Number.isInteger(rawInputDiagnostics.unrecognizedFieldCount)
+                ? Math.max(0, Math.min(100, rawInputDiagnostics.unrecognizedFieldCount))
+                : 0,
+            mismatchReasons: Array.isArray(rawInputDiagnostics.mismatchReasons)
+                ? [...new Set(rawInputDiagnostics.mismatchReasons.filter(reason => safeMismatchReasons.has(reason)))].slice(0, 32)
+                : [],
+        } : undefined;
         console.warn("[PAYU_CHECKOUT_PRO_HASH] rejected", {
             code,
             hashName: safeHashName(req.body?.hashName),
             hashType: safeHashType(req.body?.hashType),
             reasonCode,
+            ...(safeInputDiagnostics ? { inputDiagnostics: safeInputDiagnostics } : {}),
         });
         return res.status(clientError ? 400 : 500).json({
             success: false,

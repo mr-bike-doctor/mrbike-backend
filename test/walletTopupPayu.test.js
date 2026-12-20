@@ -402,16 +402,26 @@ const run = async () => {
     )
 
     const checkoutDetailsVar1 = JSON.stringify({
-      requestId: "WTOPHASH-checkout",
-      transactionDetails: { amount: 500, txnId: fields.txnid },
-      customerDetails: { mobile: fields.phone },
-      useCase: { getAdditionalCharges: true, getSdkDetails: true },
+      requestId: `${fields.txnid}${Date.now()}`,
+      transactionDetails: { amount: 500, txnId: fields.txnid, source: "Android_SDK" },
+      customerDetails: { mobile: fields.phone, ifscCodes: [] },
+      useCase: {
+        checkCustomerEligibility: true,
+        checkDownStatus: true,
+        getAdditionalCharges: true,
+        getExtendedPaymentDetails: true,
+        getTaxSpecification: true,
+        getMerchantDetails: true,
+        getPaymentDetailsWithExtraFields: true,
+        getSdkDetails: true,
+      },
+      isSITxn: false,
     })
     const checkoutDetailsHashString = `testkey|get_checkout_details|${checkoutDetailsVar1}|`
     assert.strictEqual(
       generate("get_checkout_details", checkoutDetailsHashString, { hashType: null }),
       crypto.createHash("sha512").update(`${checkoutDetailsHashString}testsalt`).digest("hex"),
-      "get_checkout_details accepts the SDK JSON var1 only when its payment fields match the pending session",
+      "get_checkout_details accepts the installed Android SDK JSON shape while binding its payment fields to the pending session",
     )
     const sdkConfigurationHashString = "testkey|get_sdk_configuration|GET|"
     assert.strictEqual(
@@ -432,13 +442,13 @@ const run = async () => {
       phone: fields.phone,
       requestId: `${fields.txnid}${Date.now()}`,
       requestType: "quickpay",
-      deviceId: "a1b2c3d4e5f6",
+      deviceId: "",
       userCredential: "testkey:dealer1",
     })}|${v2SigningDate}|`
     assert.strictEqual(
       generate("quickPayEvent", quickPaySigningString, { hashType: null }),
       crypto.createHash("sha512").update(`${quickPaySigningString}testsalt`).digest("hex"),
-      "quickPayEvent binds the SDK request to the stored amount, dealer credentials, phone and transaction ID",
+      "quickPayEvent accepts the SDK's empty device ID fallback while binding the payment fields to the session",
     )
 
     // Lookup hash remains HMAC-SHA1 per PayU documentation, but the request
@@ -543,6 +553,15 @@ const run = async () => {
       "checkout details reject a client-selected amount",
     )
     assert.throws(
+      () => generate("get_checkout_details", `testkey|get_checkout_details|${JSON.stringify({
+        requestId: `${fields.txnid}${Date.now()}`,
+        transactionDetails: { amount: 500, txnId: fields.txnid, source: "Android_SDK" },
+        isSITxn: true,
+      })}|`),
+      error => error.code === "PAYU_HASH_INVALID" && error.reasonCode === "GET_CHECKOUT_DETAILS_INPUT_INVALID",
+      "checkout details reject a subscription flag for a wallet top-up",
+    )
+    assert.throws(
       () => generate("get_checkout_details", `testkey|get_checkout_details|${JSON.stringify({ requestId: "bad", transactionDetails: { amount: 500, txnId: "OTHERORDER" } })}|`),
       error => error.code === "PAYU_HASH_INVALID",
       "checkout details reject another transaction ID",
@@ -591,6 +610,14 @@ const run = async () => {
       () => generate("quickPayEvent", `${JSON.stringify({ amount: 500, userToken: "dealer1", phone: "9999999999", requestId: `${fields.txnid}${Date.now()}`, requestType: "quickpay", userCredential: "testkey:dealer1" })}|${v2SigningDate}|`, { hashType: null }),
       error => error.code === "PAYU_HASH_INVALID",
       "quickPayEvent rejects a mismatched phone",
+    )
+    assert.throws(
+      () => generate("quickPayEvent", `${JSON.stringify({
+        amount: 500, userToken: "dealer1", phone: fields.phone, requestId: `${fields.txnid}${Date.now()}`,
+        requestType: "quickpay", userCredential: "testkey:dealer1", deviceId: "invalid/device",
+      })}|${v2SigningDate}|`, { hashType: null }),
+      error => error.code === "PAYU_HASH_INVALID",
+      "quickPayEvent rejects malformed non-empty device IDs",
     )
     assert.throws(
       () => generate("lookup_api_hash", "testkey|lookup_api_hash|client-controlled"),
@@ -698,11 +725,48 @@ const run = async () => {
       params: { orderId: "WTOPHASH" }, dealer_id: "dealer1",
       body: { hashName: privateHashName, hashString: "untrusted", hashType: null },
     }, unknownName)
+
+    const privatePayloadValue = "do-not-log-customer@example.test"
+    const diagnosticHashString = `${JSON.stringify({
+      amount: 501,
+      userToken: "dealer1",
+      phone: fields.phone,
+      requestId: `${fields.txnid}${Date.now()}`,
+      requestType: "quickpay",
+      deviceId: "",
+      userCredential: "testkey:dealer1",
+      privateExtra: privatePayloadValue,
+    })}|${v2SigningDate}|`
+    const diagnosticResponse = {
+      statusCode: 200,
+      status(code) { this.statusCode = code; return this },
+      json(body) { this.body = body; return this },
+    }
+    await generateWalletTopupCheckoutProHash({
+      params: { orderId: "WTOPHASH" }, dealer_id: "dealer1",
+      body: { hashName: "quickPayEvent", hashString: diagnosticHashString, hashType: null },
+    }, diagnosticResponse)
     console.warn = oldWarn
     assert.strictEqual(unknownName.statusCode, 400)
     assert.strictEqual(warnings[1][1].hashName, "unknown", "unrecognized names are not logged verbatim")
     assert.strictEqual(warnings[1][1].reasonCode, "HASH_NAME_UNSUPPORTED")
     assert.ok(!JSON.stringify(warnings).includes(privateHashName), "diagnostics never expose an unrecognized hash name")
+    assert.strictEqual(diagnosticResponse.statusCode, 400)
+    assert.deepStrictEqual(warnings[2][1].inputDiagnostics.fieldTypes, {
+      payload: "object",
+      amount: "number",
+      userToken: "string",
+      phone: "string",
+      requestId: "string",
+      requestType: "string",
+      deviceId: "string",
+      userCredential: "string",
+    }, "rejection diagnostics include only allowlisted field names and types")
+    assert.deepStrictEqual(warnings[2][1].inputDiagnostics.missingFields, [])
+    assert.strictEqual(warnings[2][1].inputDiagnostics.unrecognizedFieldCount, 1)
+    assert.deepStrictEqual(warnings[2][1].inputDiagnostics.mismatchReasons, ["unrecognized_fields", "amount_mismatch"])
+    assert.ok(!JSON.stringify(warnings).includes(privatePayloadValue), "diagnostics never expose callback values")
+    assert.ok(!JSON.stringify(warnings).includes(diagnosticHashString), "diagnostics never expose signed strings")
 
     for (const [hashName, hashString] of [
       ["payment_source", paymentSourceHashString],

@@ -181,9 +181,11 @@ const CHECKOUT_PRO_HASH_REASONS = Object.freeze({
 const checkoutProHashError = (
   message = "Invalid CheckoutPro hash request",
   reasonCode = CHECKOUT_PRO_HASH_REASONS.INPUT_MISMATCH,
+  inputDiagnostics = null,
 ) => {
   const error = qrError(message, "PAYU_HASH_INVALID")
   error.reasonCode = reasonCode
+  if (inputDiagnostics) error.inputDiagnostics = inputDiagnostics
   return error
 }
 
@@ -242,43 +244,137 @@ const sessionPhone = fields => {
 const matchesSessionPhone = (value, fields) =>
   typeof value === "string" && String(value).replace(/\D/g, "") === sessionPhone(fields)
 
-const isCheckoutDetailsVar1 = (var1, session) => {
+const hasOwn = (value, key) => Object.prototype.hasOwnProperty.call(value, key)
+
+const safeFieldType = value => {
+  if (value === null) return "null"
+  if (Array.isArray(value)) return "array"
+  return typeof value
+}
+
+const addSafeFieldTypes = (types, object, prefix, fieldNames) => {
+  if (!isPlainObject(object)) return
+  for (const fieldName of fieldNames) {
+    if (hasOwn(object, fieldName)) types[`${prefix}${fieldName}`] = safeFieldType(object[fieldName])
+  }
+}
+
+const countUnrecognizedFields = (object, allowedFields) =>
+  isPlainObject(object) ? Object.keys(object).filter(field => !allowedFields.has(field)).length : 0
+
+const checkoutDetailsInputDiagnostics = (var1, session) => {
   let params
   try {
     params = JSON.parse(var1)
   } catch (_) {
-    return false
+    return {
+      fieldTypes: { payload: "invalid_json" },
+      missingFields: ["requestId", "transactionDetails", "transactionDetails.amount"],
+      unrecognizedFieldCount: 0,
+      mismatchReasons: ["payload_invalid_json"],
+    }
   }
-  if (!hasOnlyKeys(params, new Set(["requestId", "transactionDetails", "customerDetails", "useCase"]))) return false
-  if (typeof params.requestId !== "string" || !/^[A-Za-z0-9_-]{1,64}$/.test(params.requestId)) return false
+
+  const allowedRootFields = new Set(["requestId", "transactionDetails", "customerDetails", "useCase", "isSITxn"])
+  const allowedTransactionFields = new Set(["amount", "txnId", "txnid", "source"])
+  const allowedCustomerFields = new Set(["mobile", "ifscCodes"])
+  const allowedUseCaseFields = new Set([
+    "getAdditionalCharges", "getTaxSpecification", "checkDownStatus", "getOfferDetails",
+    "getExtendedPaymentDetails", "checkCustomerEligibility", "getMerchantDetails",
+    "getPaymentDetailsWithExtraFields", "getSdkDetails",
+  ])
+  const fieldTypes = { payload: safeFieldType(params) }
+  const missingFields = []
+  const mismatchReasons = []
+  let unrecognizedFieldCount = 0
+  const addMismatch = reason => {
+    if (!mismatchReasons.includes(reason)) mismatchReasons.push(reason)
+  }
+
+  if (!isPlainObject(params)) {
+    return {
+      fieldTypes,
+      missingFields: ["requestId", "transactionDetails", "transactionDetails.amount"],
+      unrecognizedFieldCount: 0,
+      mismatchReasons: ["payload_not_object"],
+    }
+  }
+
+  addSafeFieldTypes(fieldTypes, params, "", [
+    "requestId", "transactionDetails", "customerDetails", "useCase", "isSITxn",
+    // Recognized SDK fields are listed for shape diagnostics, but remain
+    // rejected for this non-SI wallet session by the strict allowlist above.
+    "filters", "si_details", "freeTrial",
+  ])
+  unrecognizedFieldCount += countUnrecognizedFields(params, allowedRootFields)
+  if (countUnrecognizedFields(params, allowedRootFields)) addMismatch("unrecognized_root_fields")
+
+  if (!hasOwn(params, "requestId")) missingFields.push("requestId")
+  if (typeof params.requestId !== "string" || !/^[A-Za-z0-9_-]{1,64}$/.test(params.requestId || "")) {
+    addMismatch("request_id_invalid")
+  }
 
   const transaction = params.transactionDetails
-  if (
-    !hasOnlyKeys(transaction, new Set(["amount", "txnId", "txnid", "source"])) ||
-    !amountMatchesSession(transaction.amount, session.fields) ||
-    (transaction.txnId != null && String(transaction.txnId) !== String(session.fields.txnid)) ||
-    (transaction.txnid != null && String(transaction.txnid) !== String(session.fields.txnid)) ||
-    (transaction.txnId != null && transaction.txnid != null) ||
-    (transaction.source != null && transaction.source !== "Android_SDK")
-  ) return false
+  if (!hasOwn(params, "transactionDetails")) missingFields.push("transactionDetails")
+  if (!isPlainObject(transaction)) {
+    addMismatch("transaction_details_not_object")
+  } else {
+    addSafeFieldTypes(fieldTypes, transaction, "transactionDetails.", [
+      "amount", "txnId", "txnid", "source", "pre_authorize", "additional_charges", "percentage_additional_charges",
+    ])
+    const unexpectedTransactionFields = countUnrecognizedFields(transaction, allowedTransactionFields)
+    unrecognizedFieldCount += unexpectedTransactionFields
+    if (unexpectedTransactionFields) addMismatch("unrecognized_transaction_fields")
+
+    if (!hasOwn(transaction, "amount")) missingFields.push("transactionDetails.amount")
+    if (!amountMatchesSession(transaction.amount, session.fields)) addMismatch("amount_mismatch")
+    if (
+      (transaction.txnId != null && String(transaction.txnId) !== String(session.fields.txnid)) ||
+      (transaction.txnid != null && String(transaction.txnid) !== String(session.fields.txnid)) ||
+      (transaction.txnId != null && transaction.txnid != null)
+    ) addMismatch("transaction_id_mismatch")
+    if (transaction.source != null && transaction.source !== "Android_SDK") addMismatch("source_mismatch")
+  }
 
   if (params.customerDetails != null) {
     const customer = params.customerDetails
-    if (!hasOnlyKeys(customer, new Set(["mobile", "ifscCodes"]))) return false
-    if (customer.mobile != null && !matchesSessionPhone(customer.mobile, session.fields)) return false
-    if (customer.ifscCodes != null && (!Array.isArray(customer.ifscCodes) || customer.ifscCodes.length !== 0)) return false
+    if (!isPlainObject(customer)) {
+      addMismatch("customer_details_not_object")
+    } else {
+      addSafeFieldTypes(fieldTypes, customer, "customerDetails.", ["mobile", "ifscCodes"])
+      const unexpectedCustomerFields = countUnrecognizedFields(customer, allowedCustomerFields)
+      unrecognizedFieldCount += unexpectedCustomerFields
+      if (unexpectedCustomerFields) addMismatch("unrecognized_customer_fields")
+      if (customer.mobile != null && !matchesSessionPhone(customer.mobile, session.fields)) addMismatch("customer_phone_mismatch")
+      if (customer.ifscCodes != null && (!Array.isArray(customer.ifscCodes) || customer.ifscCodes.length !== 0)) {
+        addMismatch("ifsc_codes_shape_mismatch")
+      }
+    }
   }
 
   if (params.useCase != null) {
-    const supportedUseCases = new Set([
-      "getAdditionalCharges", "getTaxSpecification", "checkDownStatus", "getOfferDetails",
-      "getExtendedPaymentDetails", "checkCustomerEligibility", "getMerchantDetails",
-      "getPaymentDetailsWithExtraFields", "getSdkDetails",
-    ])
-    if (!hasOnlyKeys(params.useCase, supportedUseCases)) return false
-    if (!Object.values(params.useCase).every(value => typeof value === "boolean")) return false
+    const useCase = params.useCase
+    if (!isPlainObject(useCase)) {
+      addMismatch("use_case_not_object")
+    } else {
+      addSafeFieldTypes(fieldTypes, useCase, "useCase.", [...allowedUseCaseFields])
+      const unexpectedUseCaseFields = countUnrecognizedFields(useCase, allowedUseCaseFields)
+      unrecognizedFieldCount += unexpectedUseCaseFields
+      if (unexpectedUseCaseFields) addMismatch("unrecognized_use_case_fields")
+      if (!Object.values(useCase).every(value => typeof value === "boolean")) addMismatch("use_case_value_type_mismatch")
+    }
   }
-  return true
+
+  // PayU CheckoutPro 3.3.3 always serializes this flag. A wallet top-up has
+  // no SI parameters, so false is the only accepted value when it is present.
+  if (hasOwn(params, "isSITxn") && params.isSITxn !== false) addMismatch("si_transaction_flag_mismatch")
+
+  return { fieldTypes, missingFields, unrecognizedFieldCount, mismatchReasons }
+}
+
+const isCheckoutDetailsVar1 = (var1, session) => {
+  const diagnostics = checkoutDetailsInputDiagnostics(var1, session)
+  return { matches: diagnostics.mismatchReasons.length === 0, diagnostics }
 }
 
 const parseV2SigningPayload = hashString => {
@@ -312,20 +408,52 @@ const isOfferDetailsPayload = (hashString, session) => {
     (user.isConsented == null || user.isConsented === false)
 }
 
-const isQuickPayPayload = (hashString, session, key) => {
+const quickPayInputDiagnostics = (hashString, session, key) => {
   const payload = parseV2SigningPayload(hashString)
-  if (!payload || !hasOnlyKeys(payload, new Set([
-    "amount", "userToken", "phone", "requestId", "requestType", "deviceId", "userCredential",
-  ]))) return false
+  if (!payload) {
+    return {
+      fieldTypes: { payload: "invalid_v2_envelope" },
+      missingFields: ["amount", "userToken", "phone", "requestId", "requestType", "userCredential"],
+      unrecognizedFieldCount: 0,
+      mismatchReasons: ["v2_envelope_invalid"],
+    }
+  }
+
+  const allowedFields = new Set(["amount", "userToken", "phone", "requestId", "requestType", "deviceId", "userCredential"])
+  const requiredFields = ["amount", "userToken", "phone", "requestId", "requestType", "userCredential"]
+  const fieldTypes = { payload: safeFieldType(payload) }
+  addSafeFieldTypes(fieldTypes, payload, "", [...allowedFields])
+  const missingFields = requiredFields.filter(field => !hasOwn(payload, field))
+  const mismatchReasons = []
+  const addMismatch = reason => {
+    if (!mismatchReasons.includes(reason)) mismatchReasons.push(reason)
+  }
+  const unrecognizedFieldCount = countUnrecognizedFields(payload, allowedFields)
+  if (unrecognizedFieldCount) addMismatch("unrecognized_fields")
+  if (missingFields.includes("amount") || !amountMatchesSession(payload.amount, session.fields)) addMismatch("amount_mismatch")
+  if (String(payload.userToken) !== session.dealerId) addMismatch("dealer_token_mismatch")
+  if (!matchesSessionPhone(payload.phone, session.fields)) addMismatch("phone_mismatch")
+
   const transactionId = String(session.fields.txnid)
   const escapedTransactionId = transactionId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
-  return amountMatchesSession(payload.amount, session.fields) &&
-    String(payload.userToken) === session.dealerId &&
-    matchesSessionPhone(payload.phone, session.fields) &&
-    new RegExp(`^${escapedTransactionId}\\d{13}$`).test(String(payload.requestId || "")) &&
-    payload.requestType === "quickpay" &&
-    payload.userCredential === `${key}:${session.dealerId}` &&
-    (payload.deviceId == null || (typeof payload.deviceId === "string" && /^[A-Za-z0-9._:-]{1,128}$/.test(payload.deviceId)))
+  if (!new RegExp(`^${escapedTransactionId}\\d{13}$`).test(String(payload.requestId || ""))) {
+    addMismatch("request_id_mismatch")
+  }
+  if (payload.requestType !== "quickpay") addMismatch("request_type_mismatch")
+  if (payload.userCredential !== `${key}:${session.dealerId}`) addMismatch("user_credential_mismatch")
+  // CheckoutPro can set deviceId to the empty string when Android cannot
+  // provide an identifier. That is the SDK's explicit "not available" value.
+  if (payload.deviceId != null && !(
+    typeof payload.deviceId === "string" &&
+    (payload.deviceId === "" || /^[A-Za-z0-9._:-]{1,128}$/.test(payload.deviceId))
+  )) addMismatch("device_id_format_mismatch")
+
+  return { fieldTypes, missingFields, unrecognizedFieldCount, mismatchReasons }
+}
+
+const isQuickPayPayload = (hashString, session, key) => {
+  const diagnostics = quickPayInputDiagnostics(hashString, session, key)
+  return { matches: diagnostics.mismatchReasons.length === 0, diagnostics }
 }
 
 const matchesCheckoutProHashSession = ({ hashName, hashString, session, key }) => {
@@ -333,32 +461,32 @@ const matchesCheckoutProHashSession = ({ hashName, hashString, session, key }) =
   const userCredential = `${key}:${dealerId}`
   const serverOwnedDynamicInputs = payment?.metadata?.payu_checkout_dynamic_hash_inputs;
   if (isPlainObject(serverOwnedDynamicInputs) && serverOwnedDynamicInputs[hashName]) {
-    return serverOwnedDynamicInputs[hashName] === hashString
+    return { matches: serverOwnedDynamicInputs[hashName] === hashString, diagnostics: null }
   }
 
   if (hashName === "payment_source") {
-    return hashString === paymentRequestHashString({ key }, fields)
+    return { matches: hashString === paymentRequestHashString({ key }, fields), diagnostics: null }
   }
   if (hashName === "payment_related_details_for_mobile_sdk") {
-    return hashString === `${key}|payment_related_details_for_mobile_sdk|${userCredential}|`
+    return { matches: hashString === `${key}|payment_related_details_for_mobile_sdk|${userCredential}|`, diagnostics: null }
   }
   if (hashName === "vas_for_mobile_sdk") {
-    return hashString === `${key}|vas_for_mobile_sdk|default|`
+    return { matches: hashString === `${key}|vas_for_mobile_sdk|default|`, diagnostics: null }
   }
   // CheckoutPro 3.3.3 emits these operation-specific inputs. The API lookup
   // JSON is checked against the pending session; configuration is fixed GET.
   if (hashName === "get_sdk_configuration") {
-    return hashString === `${key}|get_sdk_configuration|GET|`
+    return { matches: hashString === `${key}|get_sdk_configuration|GET|`, diagnostics: null }
   }
-  if (hashName === "get_all_offer_details") return isOfferDetailsPayload(hashString, session)
+  if (hashName === "get_all_offer_details") return { matches: isOfferDetailsPayload(hashString, session), diagnostics: null }
   if (hashName === "quickPayEvent") return isQuickPayPayload(hashString, session, key)
 
   const var1 = parseCommandHashString(hashString, key, hashName)
-  if (var1 == null) return false
+  if (var1 == null) return { matches: false, diagnostics: null }
   if (hashName === "getBinInfo") {
-    return /^(?:default|[0-9]{6})$/.test(var1)
+    return { matches: /^(?:default|[0-9]{6})$/.test(var1), diagnostics: null }
   }
-  if (hashName === "validateVPA") return isValidVpa(var1)
+  if (hashName === "validateVPA") return { matches: isValidVpa(var1), diagnostics: null }
   if (hashName === "get_checkout_details") return isCheckoutDetailsVar1(var1, session)
 
   if (hashName === "get_eligible_payment_options") {
@@ -366,7 +494,7 @@ const matchesCheckoutProHashSession = ({ hashName, hashString, session, key }) =
     try {
       params = JSON.parse(var1)
     } catch (_) {
-      return false
+      return { matches: false, diagnostics: null }
     }
     const phoneDigits = String(fields.phone || "").replace(/\D/g, "")
     const expected = {
@@ -378,14 +506,14 @@ const matchesCheckoutProHashSession = ({ hashName, hashString, session, key }) =
       email: String(fields.email || ""),
       last_name: "",
     }
-    return isPlainObject(params) &&
+    return { matches: isPlainObject(params) &&
       Object.keys(params).length === Object.keys(expected).length &&
-      Object.entries(expected).every(([name, value]) => params[name] === value)
+      Object.entries(expected).every(([name, value]) => params[name] === value), diagnostics: null }
   }
 
   // Balance checks and MCP lookup have no input in this top-up flow unless
   // the server persisted that exact string above.
-  return false
+  return { matches: false, diagnostics: null }
 }
 
 const getCheckoutProInputReason = hashName => ({
@@ -440,8 +568,13 @@ const generateCheckoutProDynamicHash = ({ hashName, hashString, hashType, postSa
   if (expectedPostSalt && postSalt !== expectedPostSalt) {
     throw checkoutProHashError("CheckoutPro post-salt does not match payment session", CHECKOUT_PRO_HASH_REASONS.POST_SALT_MISMATCH)
   }
-  if (!matchesCheckoutProHashSession({ hashName, hashString, session, key: config.key })) {
-    throw checkoutProHashError("CheckoutPro hash does not match payment session", getCheckoutProInputReason(hashName))
+  const inputMatch = matchesCheckoutProHashSession({ hashName, hashString, session, key: config.key })
+  if (!inputMatch.matches) {
+    throw checkoutProHashError(
+      "CheckoutPro hash does not match payment session",
+      getCheckoutProInputReason(hashName),
+      inputMatch.diagnostics,
+    )
   }
   return calculateCheckoutProDynamicHash({ hashName, hashString, hashType, postSalt, salt: config.salt })
 }
