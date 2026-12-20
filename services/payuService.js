@@ -125,6 +125,9 @@ const CHECKOUT_PRO_DYNAMIC_HASH_NAMES = new Set([
   "get_eligible_payment_options",
   "validateVPA",
   "get_checkout_details",
+  "get_sdk_configuration",
+  "get_all_offer_details",
+  "quickPayEvent",
   // Official docs use the spaced alias; Android CheckoutPro 3.3.3 emits
   // lookup_api_hash from PayUCheckoutProConstants.CP_LOOKUP_API_HASH.
   "lookup api hash",
@@ -138,8 +141,27 @@ const CHECKOUT_PRO_DYNAMIC_HASH_NAMES = new Set([
   "vas_for_mobile_sdk",
 ])
 
-const checkoutProHashError = (message = "Invalid CheckoutPro hash request") =>
-  qrError(message, "PAYU_HASH_INVALID")
+const CHECKOUT_PRO_HASH_REASONS = Object.freeze({
+  UNSUPPORTED_NAME: "HASH_NAME_UNSUPPORTED",
+  INVALID_HASH_STRING: "HASH_STRING_INVALID",
+  UNSUPPORTED_HASH_TYPE: "HASH_TYPE_UNSUPPORTED",
+  PAYMENT_SESSION_INVALID: "PAYMENT_SESSION_INVALID",
+  POST_SALT_MISMATCH: "POST_SALT_MISMATCH",
+  INPUT_MISMATCH: "HASH_INPUT_MISMATCH",
+  CHECKOUT_DETAILS_INVALID: "GET_CHECKOUT_DETAILS_INPUT_INVALID",
+  SDK_CONFIGURATION_INVALID: "SDK_CONFIGURATION_INPUT_INVALID",
+  OFFER_DETAILS_INVALID: "OFFER_DETAILS_INPUT_INVALID",
+  QUICK_PAY_INVALID: "QUICKPAY_INPUT_INVALID",
+})
+
+const checkoutProHashError = (
+  message = "Invalid CheckoutPro hash request",
+  reasonCode = CHECKOUT_PRO_HASH_REASONS.INPUT_MISMATCH,
+) => {
+  const error = qrError(message, "PAYU_HASH_INVALID")
+  error.reasonCode = reasonCode
+  return error
+}
 
 const isPlainObject = value => value != null && typeof value === "object" && !Array.isArray(value)
 
@@ -165,7 +187,7 @@ const getCheckoutProHashSession = ({ payment, dealerId }, key) => {
     String(fields.productinfo || "") !== "Wallet Topup" ||
     String(fields.udf1 || "") !== requestedDealerId
   ) {
-    throw checkoutProHashError("Invalid CheckoutPro payment session")
+    throw checkoutProHashError("Invalid CheckoutPro payment session", CHECKOUT_PRO_HASH_REASONS.PAYMENT_SESSION_INVALID)
   }
   return { fields, dealerId: requestedDealerId, payment }
 }
@@ -178,6 +200,109 @@ const parseCommandHashString = (hashString, key, command) => {
 
 const isValidVpa = value =>
   typeof value === "string" && /^[A-Za-z0-9._-]{2,64}@[A-Za-z0-9.-]{2,64}$/.test(value)
+
+const hasOnlyKeys = (value, allowed) =>
+  isPlainObject(value) && Object.keys(value).every(key => allowed.has(key))
+
+const amountMatchesSession = (value, fields) =>
+  (typeof value === "string" || typeof value === "number") &&
+  String(value).trim() !== "" &&
+  Number.isFinite(Number(value)) &&
+  Number(value).toFixed(2) === Number(fields.amount).toFixed(2)
+
+const sessionPhone = fields => {
+  const digits = String(fields.phone || "").replace(/\D/g, "")
+  return digits.slice(-10) || "9999999999"
+}
+
+const matchesSessionPhone = (value, fields) =>
+  typeof value === "string" && String(value).replace(/\D/g, "") === sessionPhone(fields)
+
+const isCheckoutDetailsVar1 = (var1, session) => {
+  let params
+  try {
+    params = JSON.parse(var1)
+  } catch (_) {
+    return false
+  }
+  if (!hasOnlyKeys(params, new Set(["requestId", "transactionDetails", "customerDetails", "useCase"]))) return false
+  if (typeof params.requestId !== "string" || !/^[A-Za-z0-9_-]{1,64}$/.test(params.requestId)) return false
+
+  const transaction = params.transactionDetails
+  if (
+    !hasOnlyKeys(transaction, new Set(["amount", "txnId", "txnid", "source"])) ||
+    !amountMatchesSession(transaction.amount, session.fields) ||
+    (transaction.txnId != null && String(transaction.txnId) !== String(session.fields.txnid)) ||
+    (transaction.txnid != null && String(transaction.txnid) !== String(session.fields.txnid)) ||
+    (transaction.txnId != null && transaction.txnid != null) ||
+    (transaction.source != null && transaction.source !== "Android_SDK")
+  ) return false
+
+  if (params.customerDetails != null) {
+    const customer = params.customerDetails
+    if (!hasOnlyKeys(customer, new Set(["mobile", "ifscCodes"]))) return false
+    if (customer.mobile != null && !matchesSessionPhone(customer.mobile, session.fields)) return false
+    if (customer.ifscCodes != null && (!Array.isArray(customer.ifscCodes) || customer.ifscCodes.length !== 0)) return false
+  }
+
+  if (params.useCase != null) {
+    const supportedUseCases = new Set([
+      "getAdditionalCharges", "getTaxSpecification", "checkDownStatus", "getOfferDetails",
+      "getExtendedPaymentDetails", "checkCustomerEligibility", "getMerchantDetails",
+      "getPaymentDetailsWithExtraFields", "getSdkDetails",
+    ])
+    if (!hasOnlyKeys(params.useCase, supportedUseCases)) return false
+    if (!Object.values(params.useCase).every(value => typeof value === "boolean")) return false
+  }
+  return true
+}
+
+const parseV2SigningPayload = hashString => {
+  // payu-sdk 7.12.2 V2ApiHelper constructs the operation JSON followed by
+  // `|EEE, dd MMM yyyy HH:mm:ss GMT|`; the CheckoutPro RN callback exposes it
+  // as hashString while hashType remains unset for these requests.
+  if (!hashString.endsWith("|")) return null
+  const dateSeparator = hashString.lastIndexOf("|", hashString.length - 2)
+  if (dateSeparator <= 0) return null
+  const json = hashString.slice(0, dateSeparator)
+  const date = hashString.slice(dateSeparator + 1, -1)
+  if (!/^[A-Z][a-z]{2}, \d{2} [A-Z][a-z]{2} \d{4} \d{2}:\d{2}:\d{2} GMT$/.test(date)) return null
+  const parsedDate = Date.parse(date)
+  if (!Number.isFinite(parsedDate) || new Date(parsedDate).toUTCString() !== date) return null
+  try {
+    const payload = JSON.parse(json)
+    return isPlainObject(payload) ? payload : null
+  } catch (_) {
+    return null
+  }
+}
+
+const isOfferDetailsPayload = (hashString, session) => {
+  const payload = parseV2SigningPayload(hashString)
+  if (!payload || !hasOnlyKeys(payload, new Set(["amount", "userToken", "userDetail"]))) return false
+  if (!amountMatchesSession(payload.amount, session.fields) || String(payload.userToken) !== session.dealerId) return false
+  if (payload.userDetail == null) return true
+  const user = payload.userDetail
+  return hasOnlyKeys(user, new Set(["loggedInPhoneNumber", "isConsented"])) &&
+    matchesSessionPhone(user.loggedInPhoneNumber, session.fields) &&
+    (user.isConsented == null || user.isConsented === false)
+}
+
+const isQuickPayPayload = (hashString, session, key) => {
+  const payload = parseV2SigningPayload(hashString)
+  if (!payload || !hasOnlyKeys(payload, new Set([
+    "amount", "userToken", "phone", "requestId", "requestType", "deviceId", "userCredential",
+  ]))) return false
+  const transactionId = String(session.fields.txnid)
+  const escapedTransactionId = transactionId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+  return amountMatchesSession(payload.amount, session.fields) &&
+    String(payload.userToken) === session.dealerId &&
+    matchesSessionPhone(payload.phone, session.fields) &&
+    new RegExp(`^${escapedTransactionId}\\d{13}$`).test(String(payload.requestId || "")) &&
+    payload.requestType === "quickpay" &&
+    payload.userCredential === `${key}:${session.dealerId}` &&
+    (payload.deviceId == null || (typeof payload.deviceId === "string" && /^[A-Za-z0-9._:-]{1,128}$/.test(payload.deviceId)))
+}
 
 const matchesCheckoutProHashSession = ({ hashName, hashString, session, key }) => {
   const { fields, dealerId, payment } = session
@@ -196,6 +321,13 @@ const matchesCheckoutProHashSession = ({ hashName, hashString, session, key }) =
   if (hashName === "vas_for_mobile_sdk") {
     return hashString === `${key}|vas_for_mobile_sdk|default|`
   }
+  // CheckoutPro 3.3.3 emits these operation-specific inputs. The API lookup
+  // JSON is checked against the pending session; configuration is fixed GET.
+  if (hashName === "get_sdk_configuration") {
+    return hashString === `${key}|get_sdk_configuration|GET|`
+  }
+  if (hashName === "get_all_offer_details") return isOfferDetailsPayload(hashString, session)
+  if (hashName === "quickPayEvent") return isQuickPayPayload(hashString, session, key)
 
   const var1 = parseCommandHashString(hashString, key, hashName)
   if (var1 == null) return false
@@ -203,6 +335,7 @@ const matchesCheckoutProHashSession = ({ hashName, hashString, session, key }) =
     return /^(?:default|[0-9]{6})$/.test(var1)
   }
   if (hashName === "validateVPA") return isValidVpa(var1)
+  if (hashName === "get_checkout_details") return isCheckoutDetailsVar1(var1, session)
 
   if (hashName === "get_eligible_payment_options") {
     let params
@@ -226,10 +359,17 @@ const matchesCheckoutProHashSession = ({ hashName, hashString, session, key }) =
       Object.entries(expected).every(([name, value]) => params[name] === value)
   }
 
-  // Checkout details, balance checks, and MCP lookup have no input in this
-  // top-up flow unless the server persisted that exact string above.
+  // Balance checks and MCP lookup have no input in this top-up flow unless
+  // the server persisted that exact string above.
   return false
 }
+
+const getCheckoutProInputReason = hashName => ({
+  get_checkout_details: CHECKOUT_PRO_HASH_REASONS.CHECKOUT_DETAILS_INVALID,
+  get_sdk_configuration: CHECKOUT_PRO_HASH_REASONS.SDK_CONFIGURATION_INVALID,
+  get_all_offer_details: CHECKOUT_PRO_HASH_REASONS.OFFER_DETAILS_INVALID,
+  quickPayEvent: CHECKOUT_PRO_HASH_REASONS.QUICK_PAY_INVALID,
+})[hashName] || CHECKOUT_PRO_HASH_REASONS.INPUT_MISMATCH
 
 const calculateCheckoutProDynamicHash = ({ hashName, hashString, hashType, postSalt, salt }) => {
   if (hashType === "V2") {
@@ -245,33 +385,39 @@ const calculateCheckoutProDynamicHash = ({ hashName, hashString, hashType, postS
 
 const generateCheckoutProDynamicHash = ({ hashName, hashString, hashType, postSalt, payment, dealerId }) => {
   const config = getPayuConfig()
-  if (!config) throw qrError("PayU is not configured", "PAYU_NOT_CONFIGURED")
+  if (!config) {
+    const error = qrError("PayU is not configured", "PAYU_NOT_CONFIGURED")
+    error.reasonCode = "PAYU_NOT_CONFIGURED"
+    throw error
+  }
   if (!CHECKOUT_PRO_DYNAMIC_HASH_NAMES.has(hashName)) {
-    throw qrError("Unsupported CheckoutPro hash request", "PAYU_HASH_UNSUPPORTED")
+    const error = qrError("Unsupported CheckoutPro hash request", "PAYU_HASH_UNSUPPORTED")
+    error.reasonCode = CHECKOUT_PRO_HASH_REASONS.UNSUPPORTED_NAME
+    throw error
   }
   if (typeof hashString !== "string" || !hashString.length || hashString.length > 4096) {
-    throw qrError("Invalid CheckoutPro hash request", "PAYU_HASH_INVALID")
+    throw checkoutProHashError("Invalid CheckoutPro hash request", CHECKOUT_PRO_HASH_REASONS.INVALID_HASH_STRING)
   }
   // PayU can explicitly label the standard SHA-512 path as V1. Treating V1
   // as an unsupported type rejects normal CheckoutPro callbacks even though
   // its signing formula is the same as an omitted hashType.
   if (hashType != null && hashType !== "V1" && hashType !== "V2") {
-    throw qrError("Unsupported CheckoutPro hash type", "PAYU_HASH_INVALID")
+    throw checkoutProHashError("Unsupported CheckoutPro hash type", CHECKOUT_PRO_HASH_REASONS.UNSUPPORTED_HASH_TYPE)
   }
   if (postSalt != null && (typeof postSalt !== "string" || postSalt.length > 256)) {
-    throw qrError("Invalid CheckoutPro post-salt", "PAYU_HASH_INVALID")
+    throw checkoutProHashError("Invalid CheckoutPro post-salt", CHECKOUT_PRO_HASH_REASONS.INVALID_HASH_STRING)
   }
 
   const session = getCheckoutProHashSession({ payment, dealerId }, config.key)
   const expectedPostSalt = payment.metadata?.payu_checkout_post_salt
   if (postSalt != null && postSalt !== "" && postSalt !== String(expectedPostSalt || "")) {
-    throw checkoutProHashError("CheckoutPro post-salt does not match payment session")
+    throw checkoutProHashError("CheckoutPro post-salt does not match payment session", CHECKOUT_PRO_HASH_REASONS.POST_SALT_MISMATCH)
   }
   if (expectedPostSalt && postSalt !== expectedPostSalt) {
-    throw checkoutProHashError("CheckoutPro post-salt does not match payment session")
+    throw checkoutProHashError("CheckoutPro post-salt does not match payment session", CHECKOUT_PRO_HASH_REASONS.POST_SALT_MISMATCH)
   }
   if (!matchesCheckoutProHashSession({ hashName, hashString, session, key: config.key })) {
-    throw checkoutProHashError("CheckoutPro hash does not match payment session")
+    throw checkoutProHashError("CheckoutPro hash does not match payment session", getCheckoutProInputReason(hashName))
   }
   return calculateCheckoutProDynamicHash({ hashName, hashString, hashType, postSalt, salt: config.salt })
 }
@@ -683,6 +829,7 @@ module.exports = {
   buildCheckoutRequest,
   buildCheckoutProParams,
   CHECKOUT_PRO_DYNAMIC_HASH_NAMES,
+  CHECKOUT_PRO_HASH_REASONS,
   generateCheckoutProDynamicHash,
   getQrExpiryMinutes,
   formatAmount,

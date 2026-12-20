@@ -401,6 +401,46 @@ const run = async () => {
       "OlaMoney eligibility parameters match the stored payment session",
     )
 
+    const checkoutDetailsVar1 = JSON.stringify({
+      requestId: "WTOPHASH-checkout",
+      transactionDetails: { amount: 500, txnId: fields.txnid },
+      customerDetails: { mobile: fields.phone },
+      useCase: { getAdditionalCharges: true, getSdkDetails: true },
+    })
+    const checkoutDetailsHashString = `testkey|get_checkout_details|${checkoutDetailsVar1}|`
+    assert.strictEqual(
+      generate("get_checkout_details", checkoutDetailsHashString, { hashType: null }),
+      crypto.createHash("sha512").update(`${checkoutDetailsHashString}testsalt`).digest("hex"),
+      "get_checkout_details accepts the SDK JSON var1 only when its payment fields match the pending session",
+    )
+    const sdkConfigurationHashString = "testkey|get_sdk_configuration|GET|"
+    assert.strictEqual(
+      generate("get_sdk_configuration", sdkConfigurationHashString, { hashType: null }),
+      crypto.createHash("sha512").update(`${sdkConfigurationHashString}testsalt`).digest("hex"),
+      "get_sdk_configuration validates the SDK's fixed GET command parameter",
+    )
+    const v2SigningDate = new Date(Date.now() + 330 * 60 * 1000).toUTCString()
+    const allOffersSigningString = `${JSON.stringify({ amount: 500, userToken: "dealer1" })}|${v2SigningDate}|`
+    assert.strictEqual(
+      generate("get_all_offer_details", allOffersSigningString, { hashType: null }),
+      crypto.createHash("sha512").update(`${allOffersSigningString}testsalt`).digest("hex"),
+      "get_all_offer_details accepts the resolved SDK V2 request envelope only for this dealer and amount",
+    )
+    const quickPaySigningString = `${JSON.stringify({
+      amount: 500,
+      userToken: "dealer1",
+      phone: fields.phone,
+      requestId: `${fields.txnid}${Date.now()}`,
+      requestType: "quickpay",
+      deviceId: "a1b2c3d4e5f6",
+      userCredential: "testkey:dealer1",
+    })}|${v2SigningDate}|`
+    assert.strictEqual(
+      generate("quickPayEvent", quickPaySigningString, { hashType: null }),
+      crypto.createHash("sha512").update(`${quickPaySigningString}testsalt`).digest("hex"),
+      "quickPayEvent binds the SDK request to the stored amount, dealer credentials, phone and transaction ID",
+    )
+
     // Lookup hash remains HMAC-SHA1 per PayU documentation, but the request
     // string must first have been recorded by the server with this order.
     const lookupHashString = "testkey|lookup_api_hash|server-owned-lookup-request"
@@ -432,7 +472,6 @@ const run = async () => {
       "documented lookup alias retains HMAC-SHA1",
     )
     const optionalHashInputs = {
-      get_checkout_details: "testkey|get_checkout_details|server-owned-session-details|",
       check_balance: "testkey|check_balance|server-owned-session-balance",
       checkBalanceApiHash: "testkey|checkBalanceApiHash|server-owned-session-balance",
     }
@@ -466,12 +505,12 @@ const run = async () => {
 
     assert.throws(
       () => generate("payment", paymentSourceHashString),
-      error => error.code === "PAYU_HASH_UNSUPPORTED",
+      error => error.code === "PAYU_HASH_UNSUPPORTED" && error.reasonCode === "HASH_NAME_UNSUPPORTED",
       "payment is a static additional parameter, not a dynamic callback name",
     )
     assert.throws(
       () => generate("validateVPA", "testkey|validateVPA|dealer@upi|", { hashType: "V3" }),
-      error => error.code === "PAYU_HASH_INVALID",
+      error => error.code === "PAYU_HASH_INVALID" && error.reasonCode === "HASH_TYPE_UNSUPPORTED",
       "unknown hash types remain rejected",
     )
     assert.throws(
@@ -495,8 +534,63 @@ const run = async () => {
     )
     assert.throws(
       () => generate("get_checkout_details", "testkey|get_checkout_details|client-controlled|"),
+      error => error.code === "PAYU_HASH_INVALID" && error.reasonCode === "GET_CHECKOUT_DETAILS_INPUT_INVALID",
+      "checkout details reject non-JSON and unbound inputs with a sanitized reason",
+    )
+    assert.throws(
+      () => generate("get_checkout_details", `testkey|get_checkout_details|${JSON.stringify({ requestId: "bad", transactionDetails: { amount: 1 } })}|`),
+      error => error.code === "PAYU_HASH_INVALID" && error.reasonCode === "GET_CHECKOUT_DETAILS_INPUT_INVALID",
+      "checkout details reject a client-selected amount",
+    )
+    assert.throws(
+      () => generate("get_checkout_details", `testkey|get_checkout_details|${JSON.stringify({ requestId: "bad", transactionDetails: { amount: 500, txnId: "OTHERORDER" } })}|`),
       error => error.code === "PAYU_HASH_INVALID",
-      "optional checkout details require an exact server-owned hash input",
+      "checkout details reject another transaction ID",
+    )
+    assert.throws(
+      () => generate("get_checkout_details", `testkey|get_checkout_details|${JSON.stringify({ requestId: "bad", transactionDetails: { amount: 500 }, unexpected: "payload" })}|`),
+      error => error.code === "PAYU_HASH_INVALID",
+      "checkout details reject unrecognized client payload fields",
+    )
+    assert.throws(
+      () => generate("get_sdk_configuration", "testkey|get_sdk_configuration|POST|", { hashType: null }),
+      error => error.code === "PAYU_HASH_INVALID" && error.reasonCode === "SDK_CONFIGURATION_INPUT_INVALID",
+      "SDK configuration accepts only the SDK's fixed GET operation",
+    )
+    assert.throws(
+      () => generate("get_all_offer_details", `${JSON.stringify({ amount: 1, userToken: "dealer1" })}|${v2SigningDate}|`, { hashType: null }),
+      error => error.code === "PAYU_HASH_INVALID" && error.reasonCode === "OFFER_DETAILS_INPUT_INVALID",
+      "offer lookup rejects a client-selected amount",
+    )
+    assert.throws(
+      () => generate("get_all_offer_details", `${JSON.stringify({ amount: 500, userToken: "dealer2" })}|${v2SigningDate}|`, { hashType: null }),
+      error => error.code === "PAYU_HASH_INVALID",
+      "offer lookup rejects a different dealer token",
+    )
+    assert.throws(
+      () => generate("get_all_offer_details", `${JSON.stringify({ amount: 500, userToken: "dealer1", arbitrary: "value" })}|${v2SigningDate}|`, { hashType: null }),
+      error => error.code === "PAYU_HASH_INVALID",
+      "offer lookup rejects unrecognized client payload fields",
+    )
+    assert.throws(
+      () => generate("quickPayEvent", `${JSON.stringify({ amount: 1, userToken: "dealer1", phone: fields.phone, requestId: `${fields.txnid}${Date.now()}`, requestType: "quickpay", userCredential: "testkey:dealer1" })}|${v2SigningDate}|`, { hashType: null }),
+      error => error.code === "PAYU_HASH_INVALID" && error.reasonCode === "QUICKPAY_INPUT_INVALID",
+      "quickPayEvent rejects a client-selected amount",
+    )
+    assert.throws(
+      () => generate("quickPayEvent", `${JSON.stringify({ amount: 500, userToken: "dealer2", phone: fields.phone, requestId: `${fields.txnid}${Date.now()}`, requestType: "quickpay", userCredential: "testkey:dealer2" })}|${v2SigningDate}|`, { hashType: null }),
+      error => error.code === "PAYU_HASH_INVALID",
+      "quickPayEvent rejects a different dealer token and credential",
+    )
+    assert.throws(
+      () => generate("quickPayEvent", `${JSON.stringify({ amount: 500, userToken: "dealer1", phone: fields.phone, requestId: "OTHERORDER1234567890123", requestType: "quickpay", userCredential: "testkey:dealer1" })}|${v2SigningDate}|`, { hashType: null }),
+      error => error.code === "PAYU_HASH_INVALID",
+      "quickPayEvent rejects another transaction's request ID",
+    )
+    assert.throws(
+      () => generate("quickPayEvent", `${JSON.stringify({ amount: 500, userToken: "dealer1", phone: "9999999999", requestId: `${fields.txnid}${Date.now()}`, requestType: "quickpay", userCredential: "testkey:dealer1" })}|${v2SigningDate}|`, { hashType: null }),
+      error => error.code === "PAYU_HASH_INVALID",
+      "quickPayEvent rejects a mismatched phone",
     )
     assert.throws(
       () => generate("lookup_api_hash", "testkey|lookup_api_hash|client-controlled"),
@@ -572,17 +666,26 @@ const run = async () => {
       status(code) { this.statusCode = code; return this },
       json(body) { this.body = body; return this },
     }
-    const maliciousPayload = "testkey|validateVPA|dealer-private@example.test|"
+    const maliciousPayload = `${JSON.stringify({
+      amount: 500,
+      userToken: "dealer1",
+      phone: "dealer-private@example.test",
+      requestId: `${fields.txnid}${Date.now()}`,
+      requestType: "quickpay",
+      userCredential: "testkey:dealer1",
+    })}|${v2SigningDate}|`
     await generateWalletTopupCheckoutProHash({
       params: { orderId: "WTOPHASH" }, dealer_id: "dealer1",
-      body: { hashName: "validateVPA", hashString: maliciousPayload, hashType: "V1", postSalt: "sensitive-post-salt" },
+      body: { hashName: "quickPayEvent", hashString: maliciousPayload, hashType: null, postSalt: "sensitive-post-salt" },
     }, malicious)
     console.warn = oldWarn
     assert.strictEqual(malicious.statusCode, 400, "malicious callback parameters are rejected")
-    assert.deepStrictEqual(Object.keys(warnings[0][1]).sort(), ["code", "hashName", "hashType"])
+    assert.deepStrictEqual(Object.keys(warnings[0][1]).sort(), ["code", "hashName", "hashType", "reasonCode"])
     assert.strictEqual(warnings[0][1].code, "PAYU_HASH_INVALID")
-    assert.strictEqual(warnings[0][1].hashName, "validateVPA")
-    assert.strictEqual(warnings[0][1].hashType, "V1")
+    assert.strictEqual(warnings[0][1].hashName, "quickPayEvent")
+    assert.strictEqual(warnings[0][1].hashType, null)
+    assert.strictEqual(warnings[0][1].reasonCode, "POST_SALT_MISMATCH")
+    assert.strictEqual(malicious.body.reasonCode, "POST_SALT_MISMATCH", "client-visible diagnostic reason is a sanitized enum")
     assert.ok(!JSON.stringify(warnings).includes(maliciousPayload), "diagnostics never include raw hashString")
     assert.ok(!JSON.stringify(warnings).includes("sensitive-post-salt"), "diagnostics never include postSalt")
 
@@ -590,6 +693,10 @@ const run = async () => {
       ["payment_source", paymentSourceHashString],
       ["payment_related_details_for_mobile_sdk", "testkey|payment_related_details_for_mobile_sdk|testkey:dealer1|"],
       ["vas_for_mobile_sdk", "testkey|vas_for_mobile_sdk|default|"],
+      ["get_checkout_details", checkoutDetailsHashString],
+      ["get_sdk_configuration", sdkConfigurationHashString],
+      ["get_all_offer_details", allOffersSigningString],
+      ["quickPayEvent", quickPaySigningString],
     ]) {
       const callbackResponse = {
         statusCode: 200,
@@ -598,7 +705,7 @@ const run = async () => {
       }
       await generateWalletTopupCheckoutProHash({
         params: { orderId: "WTOPHASH" }, dealer_id: "dealer1",
-        body: { hashName, hashString },
+        body: { hashName, hashString, hashType: null },
       }, callbackResponse)
       assert.strictEqual(callbackResponse.statusCode, 200, `${hashName} callback is accepted for the owning pending session`)
       assert.ok(/^[0-9a-f]{128}$/.test(callbackResponse.body.hash), `${hashName} callback returns a SHA-512 hash`)

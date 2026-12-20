@@ -486,11 +486,13 @@ const verifyWalletTopupStatus = async (req, res) => {
             success: true,
             data: {
                 order_id: payment.orderId,
+                amount: payment.orderAmount,
                 payment_status: verifiedSuccess ? "SUCCESS" : payment.order_status === "SUCCESS" ? "PENDING" : payment.order_status,
                 under_verification: payment.order_status === "SUCCESS" && !verifiedSuccess,
                 wallet_credited: finalization?.wallet_credit_state === "CREDITED",
                 wallet_credit_state: finalization?.wallet_credit_state || "PENDING",
                 wallet_credited_at: finalization?.wallet_credited_at || null,
+                transaction_reference: payment.transaction_id || payment.utr_number || payment.orderId,
             },
         });
     } catch (error) {
@@ -527,18 +529,24 @@ const generateWalletTopupCheckoutProHash = async (req, res) => {
         const clientError = ["PAYU_HASH_UNSUPPORTED", "PAYU_HASH_INVALID", "PAYU_NOT_CONFIGURED"].includes(error.code);
         // Hash protocol metadata only. Never record the string being signed,
         // post-salt, credentials, hash result, or customer/payment details.
-        const safeToken = (value) => typeof value === "string" && /^[A-Za-z0-9_ -]{1,64}$/.test(value)
+        const safeHashName = (value) => typeof value === "string" && /^[A-Za-z_][A-Za-z0-9_]{0,63}$/.test(value)
             ? value
             : value == null ? null : "invalid";
-        const code = error.code || "PAYU_HASH_FAILED";
+        const safeHashType = value => value == null ? null : ["V1", "V2"].includes(value) ? value : "invalid";
+        const safeCodes = new Set(["PAYU_HASH_UNSUPPORTED", "PAYU_HASH_INVALID", "PAYU_NOT_CONFIGURED"]);
+        const code = safeCodes.has(error.code) ? error.code : "PAYU_HASH_FAILED";
+        const safeReasons = new Set([...Object.values(payu.CHECKOUT_PRO_HASH_REASONS), "PAYU_NOT_CONFIGURED", "HASH_INTERNAL_ERROR"]);
+        const reasonCode = safeReasons.has(error.reasonCode) ? error.reasonCode : "HASH_INTERNAL_ERROR";
         console.warn("[PAYU_CHECKOUT_PRO_HASH] rejected", {
             code,
-            hashName: safeToken(req.body?.hashName),
-            hashType: safeToken(req.body?.hashType),
+            hashName: safeHashName(req.body?.hashName),
+            hashType: safeHashType(req.body?.hashType),
+            reasonCode,
         });
         return res.status(clientError ? 400 : 500).json({
             success: false,
             code,
+            reasonCode,
             message: clientError ? error.message : "Unable to generate CheckoutPro hash",
         });
     }
@@ -797,12 +805,17 @@ const createOrderForAdd = async (req, res) => {
             production: /(^|\.)secure\.payu\.in\//i.test(checkout.action),
         });
 
+        const orderAgeMs = Date.now() - new Date(existing.createdAt || existing.metadata?.created_at || Date.now()).getTime();
+        const retryNewAfterSeconds = Number.isFinite(orderAgeMs)
+            ? Math.max(0, Math.ceil((WALLET_TOPUP_REUSE_WINDOW_MS - Math.max(0, orderAgeMs)) / 1000))
+            : 0;
+
         return res.status(200).json({
             success: true,
             order_id: orderId,
             gateway: payu.PAYU_GATEWAY,
             reused,
-            ...(reusable ? { retry_new_after_seconds: Math.max(1, Math.ceil(reuseRemainingMs / 1000)) } : {}),
+            retry_new_after_seconds: retryNewAfterSeconds,
             // The app POSTs these fields to `action` inside a WebView and
             // closes it once PayU redirects to `callback_url`.
             checkout: { ...checkout, callback_url: existing?.metadata?.payu_checkout_callback_url || callbackUrl },
