@@ -13,6 +13,7 @@ let verificationResult = true;
 let sendResult = { reused: false };
 let limiterFinalized = 0;
 let limiterReleased = 0;
+let limiterReservation = { allowed: true };
 
 class FakeCustomer {
   constructor(values) {
@@ -50,9 +51,18 @@ class FakeDealer {
 }
 
 const fakeLimiter = {
-  async reserveOtpRequest() { return { allowed: true }; },
+  async reserveOtpRequest() { return limiterReservation; },
   async finalizeSuccessfulOtpRequest() { limiterFinalized += 1; },
   async releaseOtpReservation() { limiterReleased += 1; },
+  getOtpLockRetryDetails(lockedUntil) {
+    const retryAfterSeconds = Math.max(0, Math.ceil((new Date(lockedUntil).getTime() - Date.now()) / 1000));
+    const retryAfterMinutes = Math.ceil(retryAfterSeconds / 60);
+    return {
+      message: `OTP request limit reached. Please try again in ${retryAfterMinutes} minutes.`,
+      lockedUntil,
+      retryAfterSeconds,
+    };
+  },
   getNormalizedPhone(phone) { return String(phone).trim().startsWith("+") ? String(phone).trim() : `+91${String(phone).trim()}`; },
 };
 
@@ -61,7 +71,9 @@ function respond() {
     statusCode: 200,
     body: null,
     cookies: [],
+    headers: {},
     status(code) { this.statusCode = code; return this; },
+    set(name, value) { this.headers[name] = value; return this; },
     cookie(...args) { this.cookies.push(args); return this; },
     json(body) { this.body = body; return this; },
   };
@@ -174,6 +186,24 @@ async function run() {
 
   assert.ok(limiterFinalized >= 3, "customer and partner send calls retain the existing limiter accounting");
   assert.strictEqual(limiterReleased, 0);
+
+  limiterReservation = { allowed: false, lockedUntil: new Date(Date.now() + 180000) };
+  const blockedCustomerLogin = respond();
+  await customerAuth.userLogin({ body: { phone: "9876543211" }, headers: {} }, blockedCustomerLogin);
+  assert.strictEqual(blockedCustomerLogin.statusCode, 429);
+  assert.match(blockedCustomerLogin.body.message, /try again in 3 minutes/);
+  assert.ok(blockedCustomerLogin.body.retryAfterSeconds >= 179 && blockedCustomerLogin.body.retryAfterSeconds <= 180);
+  assert.strictEqual(blockedCustomerLogin.headers["Retry-After"], String(blockedCustomerLogin.body.retryAfterSeconds));
+
+  const blockedCustomerResend = respond();
+  await customerAuth.resendOtp({ body: { phone: "9876543210" }, headers: {} }, blockedCustomerResend);
+  assert.strictEqual(blockedCustomerResend.statusCode, 429, "customer resend uses the shared countdown response");
+  assert.ok(blockedCustomerResend.body.retryAfterSeconds > 0);
+
+  const blockedPartnerLogin = respond();
+  await partnerAuth.usersignin({ body: { phone: "9123456781" }, headers: {} }, blockedPartnerLogin);
+  assert.strictEqual(blockedPartnerLogin.statusCode, 429, "partner login uses the shared countdown response");
+  assert.ok(blockedPartnerLogin.body.retryAfterSeconds > 0);
   console.log("authDiOtpControllers tests passed (customer and partner contracts; mocked provider)");
 }
 

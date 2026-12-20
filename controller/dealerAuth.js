@@ -19,7 +19,7 @@ const jwt = require("jsonwebtoken");
 const mongoose = require("mongoose");
 const { sendemails } = require("../helper/helper");
 const { isDealerTestPhone, isDealerTestOtpValid } = require("../helper/playStoreTestAccounts");
-const { reserveOtpRequest, finalizeSuccessfulOtpRequest, releaseOtpReservation, getNormalizedPhone } = require("../helper/otpRateLimiter");
+const { reserveOtpRequest, finalizeSuccessfulOtpRequest, releaseOtpReservation, getOtpLockRetryDetails, getNormalizedPhone } = require("../helper/otpRateLimiter");
 const { sendOtp: sendDiOtp, verifyOtp: verifyDiOtp } = require("../helper/diotp");
 
 async function sendOtp(req, res) {
@@ -140,10 +140,11 @@ async function usersignin(req, res) {
 
     const reservation = await reserveOtpRequest(phoneNumber);
     if (!reservation.allowed) {
+      const retryDetails = getOtpLockRetryDetails(reservation.lockedUntil);
+      if (retryDetails.retryAfterSeconds) res.set?.("Retry-After", String(retryDetails.retryAfterSeconds));
       return res.status(429).json({
         success: false,
-        message: "OTP request limit reached. Please try again after 6 hours.",
-        lockedUntil: reservation.lockedUntil || undefined,
+        ...retryDetails,
       });
     }
 

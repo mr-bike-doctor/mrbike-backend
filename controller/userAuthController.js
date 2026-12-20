@@ -4,7 +4,7 @@ require('dotenv').config({ path: path.join(__dirname, '../.env') });
 const customers = require('../models/customer_model');
 const { generateUniqueReferralCode } = require('../utils/referralCodeGenerator');
 const { isCustomerTestPhone, isCustomerTestOtpValid } = require('../helper/playStoreTestAccounts');
-const { reserveOtpRequest, finalizeSuccessfulOtpRequest, releaseOtpReservation, getNormalizedPhone } = require('../helper/otpRateLimiter');
+const { reserveOtpRequest, finalizeSuccessfulOtpRequest, releaseOtpReservation, getOtpLockRetryDetails, getNormalizedPhone } = require('../helper/otpRateLimiter');
 const { sendOtp: sendDiOtp, verifyOtp: verifyDiOtp } = require('../helper/diotp');
 
 async function userLogin(req, res) {
@@ -45,10 +45,11 @@ async function userLogin(req, res) {
 
         const reservation = await reserveOtpRequest(phoneNumber);
         if (!reservation.allowed) {
+            const retryDetails = getOtpLockRetryDetails(reservation.lockedUntil);
+            if (retryDetails.retryAfterSeconds) res.set?.("Retry-After", String(retryDetails.retryAfterSeconds));
             return res.status(429).json({
                 success: false,
-                message: "OTP request limit reached. Please try again after 6 hours.",
-                lockedUntil: reservation.lockedUntil || undefined,
+                ...retryDetails,
             });
         }
 
@@ -176,10 +177,11 @@ async function resendOtp(req, res) {
 
         const reservation = await reserveOtpRequest(phoneNumber);
         if (!reservation.allowed) {
+            const retryDetails = getOtpLockRetryDetails(reservation.lockedUntil);
+            if (retryDetails.retryAfterSeconds) res.set?.("Retry-After", String(retryDetails.retryAfterSeconds));
             return res.status(429).json({
                 success: false,
-                message: "OTP request limit reached. Please try again after 6 hours.",
-                lockedUntil: reservation.lockedUntil || undefined,
+                ...retryDetails,
             });
         }
 

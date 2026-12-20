@@ -2,7 +2,8 @@ const OtpRequestLimit = require("../models/otpRequestLimit");
 const { normalizePhone } = require("./playStoreTestAccounts");
 
 const OTP_SEND_LIMIT = 3;
-const OTP_LOCK_WINDOW_MS = 6 * 60 * 60 * 1000;
+const OTP_LOCK_WINDOW_MS = 30 * 60 * 1000;
+const LEGACY_OTP_LOCK_WINDOW_MS = 6 * 60 * 60 * 1000;
 
 function getNormalizedPhone(phone) {
   return normalizePhone(phone).trim();
@@ -23,11 +24,59 @@ async function resetIfExpired(phone, now = new Date()) {
   );
 }
 
+async function migrateActiveLock(phone, now = new Date()) {
+  const current = await OtpRequestLimit.findOne({ phone }).lean();
+  const lockedUntil = current?.lockedUntil ? new Date(current.lockedUntil) : null;
+  if (!lockedUntil || lockedUntil <= now) return;
+
+  // Existing locks were created with a six-hour expiry. Cap them from their
+  // original lock time so deploying this change cannot extend or restart them.
+  const lockedAt = current.lockedAt
+    ? new Date(current.lockedAt)
+    : new Date(lockedUntil.getTime() - LEGACY_OTP_LOCK_WINDOW_MS);
+  const maximumLockedUntil = new Date(lockedAt.getTime() + OTP_LOCK_WINDOW_MS);
+  if (lockedUntil <= maximumLockedUntil) return;
+
+  await OtpRequestLimit.updateOne(
+    {
+      phone,
+      lockedUntil: current.lockedUntil,
+      lockedAt: current.lockedAt ?? null,
+    },
+    {
+      $set: {
+        lockedUntil: maximumLockedUntil,
+        ...(current.lockedAt ? {} : { lockedAt }),
+      },
+    },
+  );
+}
+
+function getOtpLockRetryDetails(lockedUntil, now = new Date()) {
+  const expiry = lockedUntil ? new Date(lockedUntil) : null;
+  const retryAfterSeconds = expiry ? Math.max(0, Math.ceil((expiry.getTime() - now.getTime()) / 1000)) : null;
+  if (retryAfterSeconds === null || retryAfterSeconds === 0) {
+    return {
+      message: "OTP request limit reached. Please try again later.",
+      lockedUntil: expiry || undefined,
+      retryAfterSeconds: retryAfterSeconds || undefined,
+    };
+  }
+
+  const retryAfterMinutes = Math.ceil(retryAfterSeconds / 60);
+  return {
+    message: `OTP request limit reached. Please try again in ${retryAfterMinutes} minute${retryAfterMinutes === 1 ? "" : "s"}.`,
+    lockedUntil: expiry,
+    retryAfterSeconds,
+  };
+}
+
 async function reserveOtpRequest(phone) {
   const normalizedPhone = getNormalizedPhone(phone);
   const now = new Date();
 
   await ensureLimitDocument(normalizedPhone);
+  await migrateActiveLock(normalizedPhone, now);
   await resetIfExpired(normalizedPhone, now);
 
   const reservation = await OtpRequestLimit.findOneAndUpdate(
@@ -116,5 +165,6 @@ module.exports = {
   reserveOtpRequest,
   finalizeSuccessfulOtpRequest,
   releaseOtpReservation,
+  getOtpLockRetryDetails,
   getNormalizedPhone,
 };
