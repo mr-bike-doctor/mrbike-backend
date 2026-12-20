@@ -6,7 +6,8 @@ const assert = require("assert")
 const crypto = require("crypto")
 const axios = require("axios")
 const payuRequestGate = require("../services/payuMerchantRequestGate")
-const { selectLimiter } = require("../middlewares/rateLimits")
+const { selectLimiter, paymentWrite } = require("../middlewares/rateLimits")
+const { verifyDealerToken } = require("../middlewares/dealerAuth")
 
 payuRequestGate.acquirePayuRequestSlot = async () => {}
 payuRequestGate.notePayuRateLimit = async (retryMs) => retryMs
@@ -37,6 +38,7 @@ verificationService.verifyPayuTransaction = async () => {
   if (verifyError) throw verifyError
   return { details: verifyRow, deferred: verifyDeferred }
 }
+const paymentRouter = require("../routes/payment")
 const walletTopupService = require("../services/walletTopupService")
 const finalizeCalls = []
 walletTopupService.finalizeWalletTopup = async (id) => { finalizeCalls.push(String(id)); return { credited: true } }
@@ -137,6 +139,11 @@ const run = async () => {
         dealer,
       }, response)
       return response
+    }
+
+    for (const amount of ["0", "-1", "not-a-number"]) {
+      const rejected = await invoke(amount)
+      assert.strictEqual(rejected.statusCode, 400, `invalid wallet amount ${amount} is rejected`)
     }
 
     const first = await invoke()
@@ -300,6 +307,20 @@ const run = async () => {
   // rules, and the HTTP handler scopes requests to an owned pending order.
   {
     const hashString = "testkey|validateVPA|user@upi|"
+    const hashRoute = paymentRouter.stack.find(layer => layer.route?.path === "/wallet-topups/:orderId/checkoutpro/hash")?.route
+    assert.ok(hashRoute, "CheckoutPro hash route is registered")
+    assert.strictEqual(hashRoute.methods.post, true)
+    assert.strictEqual(hashRoute.stack[0].handle, verifyDealerToken, "hash requests require dealer authentication")
+    assert.strictEqual(hashRoute.stack[1].handle, paymentWrite, "hash requests use the actor-keyed payment write limiter")
+    let authNextCalled = false
+    const unauthenticated = {
+      statusCode: 200,
+      status(code) { this.statusCode = code; return this; },
+      json(body) { this.body = body; return this; },
+    }
+    await verifyDealerToken({ headers: {} }, unauthenticated, () => { authNextCalled = true })
+    assert.strictEqual(unauthenticated.statusCode, 401, "missing dealer credentials are rejected before the handler")
+    assert.strictEqual(authNextCalled, false)
     assert.strictEqual(
       selectLimiter({ path: "/bikedoctor/payment/wallet-topups/WTOPHASH/checkoutpro/hash", method: "POST" }),
       null,
@@ -322,17 +343,19 @@ const run = async () => {
       error => error.code === "PAYU_HASH_UNSUPPORTED",
       "dynamic callback cannot be used to mint another payment hash",
     )
+    assert.throws(
+      () => payu.generateCheckoutProDynamicHash({ hashName: "validateVPA", hashString, hashType: "V1" }),
+      error => error.code === "PAYU_HASH_INVALID",
+      "only the documented V2 hash type is accepted",
+    )
 
     const originalFindOne = Payment.findOne
     const pending = topup({ orderId: "WTOPHASH", dealer_id: "dealer1" })
     Payment.findOne = async filter => {
-      assert.deepStrictEqual(filter, {
-        orderId: "WTOPHASH",
-        dealer_id: "dealer1",
-        payment_type: "WALLET_TOPUP",
-        "metadata.gateway": "PAYU",
-      })
-      return pending
+      assert.strictEqual(filter.orderId, "WTOPHASH")
+      assert.strictEqual(filter.payment_type, "WALLET_TOPUP")
+      assert.strictEqual(filter["metadata.gateway"], "PAYU")
+      return String(filter.dealer_id) === String(pending.dealer_id) ? pending : null
     }
     const response = {
       statusCode: 200,
@@ -346,6 +369,17 @@ const run = async () => {
     }, response)
     assert.strictEqual(response.statusCode, 200)
     assert.strictEqual(response.body.hash, crypto.createHash("sha512").update(`${hashString}testsalt`).digest("hex"))
+    assert.ok(!JSON.stringify(response.body).includes("testsalt"), "dynamic hash response does not expose the merchant salt")
+    const foreignOwner = {
+      statusCode: 200,
+      status(code) { this.statusCode = code; return this },
+      json(body) { this.body = body; return this },
+    }
+    await generateWalletTopupCheckoutProHash({
+      params: { orderId: "WTOPHASH" }, dealer_id: "dealer2",
+      body: { hashName: "validateVPA", hashString },
+    }, foreignOwner)
+    assert.strictEqual(foreignOwner.statusCode, 404, "a dealer cannot request hashes for another dealer's order")
     pending.order_status = "SUCCESS"
     const closed = {
       statusCode: 200,
