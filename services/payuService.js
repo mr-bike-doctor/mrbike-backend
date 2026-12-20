@@ -141,6 +141,30 @@ const CHECKOUT_PRO_DYNAMIC_HASH_NAMES = new Set([
   "vas_for_mobile_sdk",
 ])
 
+// Names observed in the resolved Android SDK and its V2 SDK dependency. This
+// is only for safe diagnostics; names outside the signing allowlist below are
+// still rejected and never logged verbatim.
+const CHECKOUT_PRO_SDK_HASH_NAMES = new Set([
+  ...CHECKOUT_PRO_DYNAMIC_HASH_NAMES,
+  "wealth_tech_payment_source",
+  "delete_payment_instrument",
+  "check_offer_details",
+  "eligibleBinsForEMI",
+  "check_isDomestic",
+  "getEmiAmountAccordingToInterest",
+  "verify_payment",
+  "validate_offer_details",
+  "calculate_emi_hash",
+  "fetch_device_id",
+  "send_sign_in_otp",
+  "resend_sign_in_otp",
+  "verify_sign_in_otp",
+  "fetch_IFSC",
+  "deleteSavedOptions",
+  "binBaseDetails",
+  "fetchConvFee",
+])
+
 const CHECKOUT_PRO_HASH_REASONS = Object.freeze({
   UNSUPPORTED_NAME: "HASH_NAME_UNSUPPORTED",
   INVALID_HASH_STRING: "HASH_STRING_INVALID",
@@ -829,6 +853,7 @@ module.exports = {
   buildCheckoutRequest,
   buildCheckoutProParams,
   CHECKOUT_PRO_DYNAMIC_HASH_NAMES,
+  CHECKOUT_PRO_SDK_HASH_NAMES,
   CHECKOUT_PRO_HASH_REASONS,
   generateCheckoutProDynamicHash,
   getQrExpiryMinutes,

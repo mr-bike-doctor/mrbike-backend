@@ -678,7 +678,6 @@ const run = async () => {
       params: { orderId: "WTOPHASH" }, dealer_id: "dealer1",
       body: { hashName: "quickPayEvent", hashString: maliciousPayload, hashType: null, postSalt: "sensitive-post-salt" },
     }, malicious)
-    console.warn = oldWarn
     assert.strictEqual(malicious.statusCode, 400, "malicious callback parameters are rejected")
     assert.deepStrictEqual(Object.keys(warnings[0][1]).sort(), ["code", "hashName", "hashType", "reasonCode"])
     assert.strictEqual(warnings[0][1].code, "PAYU_HASH_INVALID")
@@ -688,6 +687,22 @@ const run = async () => {
     assert.strictEqual(malicious.body.reasonCode, "POST_SALT_MISMATCH", "client-visible diagnostic reason is a sanitized enum")
     assert.ok(!JSON.stringify(warnings).includes(maliciousPayload), "diagnostics never include raw hashString")
     assert.ok(!JSON.stringify(warnings).includes("sensitive-post-salt"), "diagnostics never include postSalt")
+
+    const privateHashName = "dealer-private@example.test"
+    const unknownName = {
+      statusCode: 200,
+      status(code) { this.statusCode = code; return this },
+      json(body) { this.body = body; return this },
+    }
+    await generateWalletTopupCheckoutProHash({
+      params: { orderId: "WTOPHASH" }, dealer_id: "dealer1",
+      body: { hashName: privateHashName, hashString: "untrusted", hashType: null },
+    }, unknownName)
+    console.warn = oldWarn
+    assert.strictEqual(unknownName.statusCode, 400)
+    assert.strictEqual(warnings[1][1].hashName, "unknown", "unrecognized names are not logged verbatim")
+    assert.strictEqual(warnings[1][1].reasonCode, "HASH_NAME_UNSUPPORTED")
+    assert.ok(!JSON.stringify(warnings).includes(privateHashName), "diagnostics never expose an unrecognized hash name")
 
     for (const [hashName, hashString] of [
       ["payment_source", paymentSourceHashString],

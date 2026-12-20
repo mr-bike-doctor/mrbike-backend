@@ -529,9 +529,9 @@ const generateWalletTopupCheckoutProHash = async (req, res) => {
         const clientError = ["PAYU_HASH_UNSUPPORTED", "PAYU_HASH_INVALID", "PAYU_NOT_CONFIGURED"].includes(error.code);
         // Hash protocol metadata only. Never record the string being signed,
         // post-salt, credentials, hash result, or customer/payment details.
-        const safeHashName = (value) => typeof value === "string" && /^[A-Za-z_][A-Za-z0-9_]{0,63}$/.test(value)
-            ? value
-            : value == null ? null : "invalid";
+        const safeHashName = value => value == null
+            ? null
+            : payu.CHECKOUT_PRO_SDK_HASH_NAMES.has(value) ? value : "unknown";
         const safeHashType = value => value == null ? null : ["V1", "V2"].includes(value) ? value : "invalid";
         const safeCodes = new Set(["PAYU_HASH_UNSUPPORTED", "PAYU_HASH_INVALID", "PAYU_NOT_CONFIGURED"]);
         const code = safeCodes.has(error.code) ? error.code : "PAYU_HASH_FAILED";
