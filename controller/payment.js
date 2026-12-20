@@ -499,6 +499,38 @@ const verifyWalletTopupStatus = async (req, res) => {
     }
 };
 
+// CheckoutPro requests dynamic hashes while the user is inside PayU's SDK.
+// Hash only supported PayU operations for an authenticated dealer's own
+// pending wallet top-up; never accept client-provided payment fields here.
+const generateWalletTopupCheckoutProHash = async (req, res) => {
+    try {
+        const payment = await Payment.findOne({
+            orderId: req.params.orderId,
+            dealer_id: req.dealer_id,
+            payment_type: "WALLET_TOPUP",
+            "metadata.gateway": payu.PAYU_GATEWAY,
+        });
+        if (!payment || payment.order_status !== "PENDING") {
+            return res.status(404).json({ success: false, message: "Pending wallet top-up not found" });
+        }
+
+        const hash = payu.generateCheckoutProDynamicHash({
+            hashName: req.body?.hashName,
+            hashString: req.body?.hashString,
+            hashType: req.body?.hashType,
+            postSalt: req.body?.postSalt,
+        });
+        return res.status(200).json({ success: true, hash });
+    } catch (error) {
+        const clientError = ["PAYU_HASH_UNSUPPORTED", "PAYU_HASH_INVALID", "PAYU_NOT_CONFIGURED"].includes(error.code);
+        return res.status(clientError ? 400 : 500).json({
+            success: false,
+            code: error.code || "PAYU_HASH_FAILED",
+            message: clientError ? error.message : "Unable to generate CheckoutPro hash",
+        });
+    }
+};
+
 
 // Settle an older unresolved top-up before a new checkout is opened. Never
 // marks anything failed itself: only PayU's verdict (via
@@ -746,6 +778,12 @@ const createOrderForAdd = async (req, res) => {
             };
         }
 
+        const checkoutPro = payu.buildCheckoutProParams({
+            fields: checkout.fields,
+            userId: dealer._id.toString(),
+            production: /(^|\.)secure\.payu\.in\//i.test(checkout.action),
+        });
+
         return res.status(200).json({
             success: true,
             order_id: orderId,
@@ -755,6 +793,9 @@ const createOrderForAdd = async (req, res) => {
             // The app POSTs these fields to `action` inside a WebView and
             // closes it once PayU redirects to `callback_url`.
             checkout: { ...checkout, callback_url: existing?.metadata?.payu_checkout_callback_url || callbackUrl },
+            // New app builds use CheckoutPro; older Play Store builds ignore
+            // this additive field and continue posting `checkout` as before.
+            checkout_pro: checkoutPro,
         });
 
     } catch (error) {
@@ -773,4 +814,4 @@ const createOrderForAdd = async (req, res) => {
     }
 };
 
-module.exports = { getBillByBookingId, getAllBills, getUserBillsSimple, getUserBillDetails, getAllPayments, getPaymentById, generateBill, createOrderForAdd, verifyWalletTopupStatus, verifyAndRecordWalletTopup, mapPayuMode, buildWalletTopupOrderId };
+module.exports = { getBillByBookingId, getAllBills, getUserBillsSimple, getUserBillDetails, getAllPayments, getPaymentById, generateBill, createOrderForAdd, verifyWalletTopupStatus, generateWalletTopupCheckoutProHash, verifyAndRecordWalletTopup, mapPayuMode, buildWalletTopupOrderId };

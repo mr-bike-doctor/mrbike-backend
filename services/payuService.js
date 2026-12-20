@@ -79,6 +79,83 @@ const paymentRequestHash = ({ key, salt }, p) =>
     ].join("|"),
   )
 
+// CheckoutPro keeps merchant-salt hashing on the server. These static hashes
+// are returned with one pending wallet order; the dynamic callback below is
+// separately authenticated and scoped to that same order.
+const buildCheckoutProParams = ({ fields, userId, production }) => {
+  const config = getPayuConfig()
+  if (!config) throw qrError("PayU is not configured", "PAYU_NOT_CONFIGURED")
+
+  const userCredential = `${config.key}:${String(userId)}`
+  const phoneDigits = String(fields.phone || "").replace(/\D/g, "")
+  const phone = phoneDigits.slice(-10) || "9999999999"
+  const additionalParam = {
+    udf1: String(fields.udf1 || ""),
+    udf2: String(fields.udf2 || ""),
+    payment: paymentRequestHash(config, fields),
+    payment_related_details_for_mobile_sdk: sha512(
+      `${config.key}|payment_related_details_for_mobile_sdk|${userCredential}|${config.salt}`,
+    ),
+    vas_for_mobile_sdk: sha512(
+      `${config.key}|vas_for_mobile_sdk|default|${config.salt}`,
+    ),
+  }
+
+  return {
+    key: config.key,
+    transactionId: fields.txnid,
+    amount: fields.amount,
+    productInfo: fields.productinfo,
+    firstName: fields.firstname,
+    email: fields.email,
+    phone,
+    android_surl: fields.surl,
+    android_furl: fields.furl,
+    ios_surl: fields.surl,
+    ios_furl: fields.furl,
+    environment: production ? "0" : "1",
+    userCredential,
+    userToken: String(userId),
+    additionalParam,
+  }
+}
+
+const CHECKOUT_PRO_DYNAMIC_HASH_NAMES = new Set([
+  "getBinInfo",
+  "get_eligible_payment_options",
+  "validateVPA",
+  "get_checkout_details",
+  "lookup api hash",
+  "checkBalanceApiHash",
+])
+
+const generateCheckoutProDynamicHash = ({ hashName, hashString, hashType, postSalt }) => {
+  const config = getPayuConfig()
+  if (!config) throw qrError("PayU is not configured", "PAYU_NOT_CONFIGURED")
+  if (!CHECKOUT_PRO_DYNAMIC_HASH_NAMES.has(hashName)) {
+    throw qrError("Unsupported CheckoutPro hash request", "PAYU_HASH_UNSUPPORTED")
+  }
+  if (typeof hashString !== "string" || !hashString.length || hashString.length > 4096) {
+    throw qrError("Invalid CheckoutPro hash request", "PAYU_HASH_INVALID")
+  }
+  if (hashType != null && hashType !== "V2") {
+    throw qrError("Unsupported CheckoutPro hash type", "PAYU_HASH_INVALID")
+  }
+  if (postSalt != null && (typeof postSalt !== "string" || postSalt.length > 256)) {
+    throw qrError("Invalid CheckoutPro post-salt", "PAYU_HASH_INVALID")
+  }
+
+  if (hashType === "V2") {
+    return crypto.createHmac("sha256", config.salt).update(hashString).digest("hex")
+  }
+  if (hashName === "lookup api hash") {
+    return crypto.createHmac("sha1", config.salt).update(hashString).digest("hex")
+  }
+  // CheckoutPro's callback string already includes its final pipe delimiter
+  // where required; PayU specifies direct concatenation of salt and postSalt.
+  return sha512(`${hashString}${config.salt}${postSalt || ""}`)
+}
+
 // sha512(key|command|var1|salt)
 const commandHash = ({ key, salt }, command, var1) => sha512(`${key}|${command}|${var1}|${salt}`)
 
@@ -484,6 +561,9 @@ module.exports = {
   getPayuConfig,
   getCallbackBaseUrl,
   buildCheckoutRequest,
+  buildCheckoutProParams,
+  CHECKOUT_PRO_DYNAMIC_HASH_NAMES,
+  generateCheckoutProDynamicHash,
   getQrExpiryMinutes,
   formatAmount,
   buildTxnId,

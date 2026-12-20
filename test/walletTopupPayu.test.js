@@ -6,6 +6,7 @@ const assert = require("assert")
 const crypto = require("crypto")
 const axios = require("axios")
 const payuRequestGate = require("../services/payuMerchantRequestGate")
+const { selectLimiter } = require("../middlewares/rateLimits")
 
 payuRequestGate.acquirePayuRequestSlot = async () => {}
 payuRequestGate.notePayuRateLimit = async (retryMs) => retryMs
@@ -40,7 +41,7 @@ const walletTopupService = require("../services/walletTopupService")
 const finalizeCalls = []
 walletTopupService.finalizeWalletTopup = async (id) => { finalizeCalls.push(String(id)); return { credited: true } }
 Payment.updateOne = async () => ({})
-const { verifyAndRecordWalletTopup, verifyWalletTopupStatus, mapPayuMode, createOrderForAdd, buildWalletTopupOrderId } = require("../controller/payment")
+const { verifyAndRecordWalletTopup, verifyWalletTopupStatus, generateWalletTopupCheckoutProHash, mapPayuMode, createOrderForAdd, buildWalletTopupOrderId } = require("../controller/payment")
 
 const topup = (overrides = {}) => ({
   _id: "64b7f0c2a1b2c3d4e5f60001",
@@ -145,6 +146,20 @@ const run = async () => {
     assert.strictEqual(first.body.order_id, retry.body.order_id)
     assert.strictEqual(first.body.checkout.fields.txnid, retry.body.checkout.fields.txnid)
     assert.deepStrictEqual(first.body.checkout.fields, retry.body.checkout.fields, "retry returns the original signed checkout form")
+    assert.strictEqual(first.body.checkout_pro.transactionId, first.body.order_id, "CheckoutPro uses the same idempotent server order")
+    assert.strictEqual(first.body.checkout_pro.environment, "1", "test checkout receives the test SDK environment")
+    assert.strictEqual(first.body.checkout_pro.android_surl, first.body.checkout.callback_url)
+    assert.strictEqual(first.body.checkout_pro.ios_furl, first.body.checkout.callback_url)
+    assert.strictEqual(first.body.checkout_pro.additionalParam.payment, first.body.checkout.fields.hash, "SDK payment hash matches the hosted form's signed fields")
+    assert.strictEqual(
+      first.body.checkout_pro.additionalParam.payment_related_details_for_mobile_sdk,
+      crypto.createHash("sha512").update("testkey|payment_related_details_for_mobile_sdk|testkey:dealer1|testsalt").digest("hex"),
+    )
+    assert.strictEqual(
+      first.body.checkout_pro.additionalParam.vas_for_mobile_sdk,
+      crypto.createHash("sha512").update("testkey|vas_for_mobile_sdk|default|testsalt").digest("hex"),
+    )
+    assert.ok(!JSON.stringify(first.body.checkout_pro).includes("testsalt"), "CheckoutPro params do not expose the merchant salt")
     assert.strictEqual(createCount, 1, "only one wallet payment row is created for a repeated key")
     assert.strictEqual(checkoutBuildCount, 1, "only one checkout form is generated per payment attempt")
     assert.strictEqual(buildWalletTopupOrderId("dealer1", idempotencyKey).length, 25, "PayU txnid remains within its 25 character limit")
@@ -279,6 +294,70 @@ const run = async () => {
     assert.ok(!JSON.stringify(req).includes("testsalt"), "salt never leaves the server")
     assert.strictEqual(payu.getCallbackBaseUrl(), "https://api.mrbikedoctor.com", "callbacks never use BACKEND_URL")
     process.env.PAYU_ENV = originalEnv
+  }
+
+  // CheckoutPro dynamic hash generation follows PayU's SHA-512 and V2 HMAC
+  // rules, and the HTTP handler scopes requests to an owned pending order.
+  {
+    const hashString = "testkey|validateVPA|user@upi|"
+    assert.strictEqual(
+      selectLimiter({ path: "/bikedoctor/payment/wallet-topups/WTOPHASH/checkoutpro/hash", method: "POST" }),
+      null,
+      "the hash route uses the authenticated actor-keyed payment limiter",
+    )
+    assert.strictEqual(
+      payu.generateCheckoutProDynamicHash({ hashName: "validateVPA", hashString }),
+      crypto.createHash("sha512").update(`${hashString}testsalt`).digest("hex"),
+    )
+    assert.strictEqual(
+      payu.generateCheckoutProDynamicHash({ hashName: "getBinInfo", hashString, hashType: "V2" }),
+      crypto.createHmac("sha256", "testsalt").update(hashString).digest("hex"),
+    )
+    assert.strictEqual(
+      payu.generateCheckoutProDynamicHash({ hashName: "lookup api hash", hashString }),
+      crypto.createHmac("sha1", "testsalt").update(hashString).digest("hex"),
+    )
+    assert.throws(
+      () => payu.generateCheckoutProDynamicHash({ hashName: "payment", hashString }),
+      error => error.code === "PAYU_HASH_UNSUPPORTED",
+      "dynamic callback cannot be used to mint another payment hash",
+    )
+
+    const originalFindOne = Payment.findOne
+    const pending = topup({ orderId: "WTOPHASH", dealer_id: "dealer1" })
+    Payment.findOne = async filter => {
+      assert.deepStrictEqual(filter, {
+        orderId: "WTOPHASH",
+        dealer_id: "dealer1",
+        payment_type: "WALLET_TOPUP",
+        "metadata.gateway": "PAYU",
+      })
+      return pending
+    }
+    const response = {
+      statusCode: 200,
+      body: null,
+      status(code) { this.statusCode = code; return this },
+      json(body) { this.body = body; return this },
+    }
+    await generateWalletTopupCheckoutProHash({
+      params: { orderId: "WTOPHASH" }, dealer_id: "dealer1",
+      body: { hashName: "validateVPA", hashString },
+    }, response)
+    assert.strictEqual(response.statusCode, 200)
+    assert.strictEqual(response.body.hash, crypto.createHash("sha512").update(`${hashString}testsalt`).digest("hex"))
+    pending.order_status = "SUCCESS"
+    const closed = {
+      statusCode: 200,
+      status(code) { this.statusCode = code; return this },
+      json(body) { this.body = body; return this },
+    }
+    await generateWalletTopupCheckoutProHash({
+      params: { orderId: "WTOPHASH" }, dealer_id: "dealer1",
+      body: { hashName: "validateVPA", hashString },
+    }, closed)
+    assert.strictEqual(closed.statusCode, 404, "completed orders cannot request more hashes")
+    Payment.findOne = originalFindOne
   }
 
   // Not yet submitted → stays PENDING.

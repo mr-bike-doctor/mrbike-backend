@@ -116,7 +116,8 @@ function selectLimiter(req) {
   if (
     (method === "POST" && /\/(payu|cashfree)\/(generate-qr|regenerate\/[^/]+)\/?$/.test(path)) ||
     (method === "DELETE" && /\/(payu|cashfree)\/cancel\/[^/]+\/?$/.test(path)) ||
-    (method === "POST" && /\/payment\/createorderforadd\/?$/.test(path))
+    (method === "POST" && /\/payment\/createorderforadd\/?$/.test(path)) ||
+    (method === "POST" && /\/payment\/wallet-topups\/[^/]+\/checkoutpro\/hash\/?$/.test(path))
   ) return null;
   if (/payment|cashfree|payu|invoice|checkout|\bbills?\b/.test(path)) return limiters.payment;
   if (/referral/.test(path)) return isRead(method) ? null : limiters.referral;
