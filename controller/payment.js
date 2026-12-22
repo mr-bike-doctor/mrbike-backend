@@ -545,6 +545,8 @@ const generateWalletTopupCheckoutProHash = async (req, res) => {
             "transactionDetails.additional_charges", "transactionDetails.percentage_additional_charges",
             "customerDetails.mobile", "customerDetails.ifscCodes", "amount", "userToken", "phone",
             "requestType", "deviceId", "userCredential", "getAdditionalCharges", "getTaxSpecification",
+            "userDetail", "userDetail.loggedInPhoneNumber", "userDetail.isConsented", "offerKeys",
+            "skuId", "skuAmount", "skus", "skusDetail",
             "checkDownStatus", "getOfferDetails", "getExtendedPaymentDetails", "checkCustomerEligibility",
             "getMerchantDetails", "getPaymentDetailsWithExtraFields", "getSdkDetails",
         ]);
@@ -558,9 +560,16 @@ const generateWalletTopupCheckoutProHash = async (req, res) => {
             "si_transaction_flag_mismatch", "v2_envelope_invalid", "unrecognized_fields",
             "dealer_token_mismatch", "phone_mismatch", "request_id_mismatch", "request_type_mismatch",
             "user_credential_mismatch", "device_id_format_mismatch",
+            "signing_envelope_invalid", "amount_missing", "amount_type_invalid", "user_token_missing",
+            "user_token_type_invalid", "user_token_mismatch", "user_detail_not_object",
+            "user_detail_phone_invalid", "user_detail_consent_invalid",
         ]);
         const rawInputDiagnostics = error.inputDiagnostics;
         const safeInputDiagnostics = rawInputDiagnostics && typeof rawInputDiagnostics === "object" ? {
+            fieldPresence: rawInputDiagnostics.fieldPresence && typeof rawInputDiagnostics.fieldPresence === "object"
+                ? Object.fromEntries(Object.entries(rawInputDiagnostics.fieldPresence).filter(([field, present]) =>
+                    safeInputFieldNames.has(field) && typeof present === "boolean"))
+                : {},
             fieldTypes: rawInputDiagnostics.fieldTypes && typeof rawInputDiagnostics.fieldTypes === "object"
                 ? Object.fromEntries(Object.entries(rawInputDiagnostics.fieldTypes).filter(([field, type]) =>
                     safeInputFieldNames.has(field) && safeFieldTypes.has(type)))
@@ -568,9 +577,20 @@ const generateWalletTopupCheckoutProHash = async (req, res) => {
             missingFields: Array.isArray(rawInputDiagnostics.missingFields)
                 ? [...new Set(rawInputDiagnostics.missingFields.filter(field => safeInputFieldNames.has(field)))].slice(0, 32)
                 : [],
+            emptyFields: Array.isArray(rawInputDiagnostics.emptyFields)
+                ? [...new Set(rawInputDiagnostics.emptyFields.filter(field => safeInputFieldNames.has(field)))].slice(0, 32)
+                : [],
             unrecognizedFieldCount: Number.isInteger(rawInputDiagnostics.unrecognizedFieldCount)
                 ? Math.max(0, Math.min(100, rawInputDiagnostics.unrecognizedFieldCount))
                 : 0,
+            amountMatchesSession: rawInputDiagnostics.amountMatchesSession === true,
+            userTokenMatchesSession: rawInputDiagnostics.userTokenMatchesSession === true,
+            // Offer-details requests do not contain userCredential in PayU's
+            // SDK contract, so null is retained as an explicit N/A marker.
+            userCredentialMatchesSession: typeof rawInputDiagnostics.userCredentialMatchesSession === "boolean"
+                ? rawInputDiagnostics.userCredentialMatchesSession
+                : null,
+            signingEnvelopeValid: rawInputDiagnostics.signingEnvelopeValid === true,
             mismatchReasons: Array.isArray(rawInputDiagnostics.mismatchReasons)
                 ? [...new Set(rawInputDiagnostics.mismatchReasons.filter(reason => safeMismatchReasons.has(reason)))].slice(0, 32)
                 : [],
@@ -587,6 +607,7 @@ const generateWalletTopupCheckoutProHash = async (req, res) => {
             code,
             reasonCode,
             message: clientError ? error.message : "Unable to generate CheckoutPro hash",
+            ...(safeInputDiagnostics ? { inputDiagnostics: safeInputDiagnostics } : {}),
         });
     }
 };

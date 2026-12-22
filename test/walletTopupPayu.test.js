@@ -210,6 +210,8 @@ const run = async () => {
     assert.deepStrictEqual(first.body.checkout.fields, retry.body.checkout.fields, "retry returns the original signed checkout form")
     assert.strictEqual(first.body.checkout_pro.transactionId, first.body.order_id, "CheckoutPro uses the same idempotent server order")
     assert.strictEqual(first.body.checkout_pro.environment, "1", "test checkout receives the test SDK environment")
+    assert.strictEqual(first.body.checkout_pro.userToken, "dealer1", "the backend passes the authenticated dealer id as userToken")
+    assert.strictEqual(first.body.checkout_pro.userCredential, "testkey:dealer1", "the backend passes merchant-key:dealer-id as userCredential")
     assert.strictEqual(first.body.checkout_pro.android_surl, first.body.checkout.callback_url)
     assert.strictEqual(first.body.checkout_pro.ios_furl, first.body.checkout.callback_url)
     assert.strictEqual(first.body.checkout_pro.additionalParam.payment, first.body.checkout.fields.hash, "SDK payment hash matches the hosted form's signed fields")
@@ -507,6 +509,52 @@ const run = async () => {
       crypto.createHash("sha512").update(`${allOffersSigningString}testsalt`).digest("hex"),
       "get_all_offer_details accepts the resolved SDK V2 request envelope only for this dealer and amount",
     )
+    const sdkOfferDetailsSigningString = `${JSON.stringify({
+      userToken: "dealer1",
+      offerKeys: ["synthetic-offer-key"],
+      amount: 500,
+      userDetail: { isConsented: true, loggedInPhoneNumber: "9000000000" },
+    })}|${v2SigningDate}|`
+    assert.strictEqual(
+      generate("get_all_offer_details", sdkOfferDetailsSigningString, { hashType: null }),
+      crypto.createHash("sha512").update(`${sdkOfferDetailsSigningString}testsalt`).digest("hex"),
+      "the installed SDK offer payload is accepted even when Vault identity differs from checkout phone and consent=true",
+    )
+    const sdkSkuOfferSigningString = `${JSON.stringify({
+      userToken: "dealer1",
+      amount: 500,
+      skus: [{ skuId: "synthetic-sku", skuName: "Synthetic item", skuAmount: "500", quantity: 1 }],
+      skusDetail: [{ skuId: "synthetic-sku", skuAmount: 500 }],
+    })}|${v2SigningDate}|`
+    assert.match(
+      generate("get_all_offer_details", sdkSkuOfferSigningString, { hashType: null }),
+      /^[0-9a-f]{128}$/,
+      "optional SDK SKU offer fields do not change pending-session amount and dealer checks",
+    )
+    const emptyOfferPhoneSigningString = `${JSON.stringify({
+      amount: 500,
+      userToken: "dealer1",
+      userDetail: { loggedInPhoneNumber: "   ", isConsented: false },
+    })}|${v2SigningDate}|`
+    assert.throws(
+      () => generate("get_all_offer_details", emptyOfferPhoneSigningString, { hashType: null }),
+      error => error.code === "PAYU_HASH_INVALID" &&
+        error.reasonCode === "OFFER_DETAILS_INPUT_INVALID" &&
+        error.inputDiagnostics.emptyFields.includes("userDetail.loggedInPhoneNumber") &&
+        error.inputDiagnostics.amountMatchesSession &&
+        error.inputDiagnostics.userTokenMatchesSession &&
+        error.inputDiagnostics.userCredentialMatchesSession === null &&
+        error.inputDiagnostics.signingEnvelopeValid,
+      "offer diagnostics identify a blank Vault phone field without logging its value",
+    )
+    assert.throws(
+      () => generate("get_all_offer_details", `${JSON.stringify({ amount: 500, userToken: "dealer1" })}|invalid-date|`, { hashType: null }),
+      error => error.code === "PAYU_HASH_INVALID" &&
+        error.inputDiagnostics.signingEnvelopeValid === false &&
+        error.inputDiagnostics.amountMatchesSession === false &&
+        error.inputDiagnostics.userTokenMatchesSession === false,
+      "offer diagnostics distinguish an invalid V2 signing envelope without exposing its string",
+    )
     const quickPaySigningString = `${JSON.stringify({
       amount: 500,
       // CheckoutPro 3.3.3 sources these two fields from its PayU Global Vault
@@ -665,12 +713,14 @@ const run = async () => {
     )
     assert.throws(
       () => generate("get_all_offer_details", `${JSON.stringify({ amount: 1, userToken: "dealer1" })}|${v2SigningDate}|`, { hashType: null }),
-      error => error.code === "PAYU_HASH_INVALID" && error.reasonCode === "OFFER_DETAILS_INPUT_INVALID",
+      error => error.code === "PAYU_HASH_INVALID" && error.reasonCode === "OFFER_DETAILS_INPUT_INVALID" &&
+        !error.inputDiagnostics.amountMatchesSession && error.inputDiagnostics.userTokenMatchesSession,
       "offer lookup rejects a client-selected amount",
     )
     assert.throws(
       () => generate("get_all_offer_details", `${JSON.stringify({ amount: 500, userToken: "dealer2" })}|${v2SigningDate}|`, { hashType: null }),
-      error => error.code === "PAYU_HASH_INVALID",
+      error => error.code === "PAYU_HASH_INVALID" &&
+        error.inputDiagnostics.amountMatchesSession && !error.inputDiagnostics.userTokenMatchesSession,
       "offer lookup rejects a different dealer token",
     )
     assert.throws(
@@ -838,6 +888,22 @@ const run = async () => {
       params: { orderId: "WTOPHASH" }, dealer_id: "dealer1",
       body: { hashName: "quickPayEvent", hashString: diagnosticHashString, hashType: null },
     }, diagnosticResponse)
+    const emptyOfferPhone = "   "
+    const offerDiagnosticHashString = `${JSON.stringify({
+      amount: 500,
+      userToken: "dealer1",
+      userDetail: { loggedInPhoneNumber: emptyOfferPhone, isConsented: false },
+    })}|${v2SigningDate}|`
+    const offerDiagnosticResponse = {
+      statusCode: 200,
+      body: null,
+      status(code) { this.statusCode = code; return this },
+      json(body) { this.body = body; return this },
+    }
+    await generateWalletTopupCheckoutProHash({
+      params: { orderId: "WTOPHASH" }, dealer_id: "dealer1",
+      body: { hashName: "get_all_offer_details", hashString: offerDiagnosticHashString, hashType: null },
+    }, offerDiagnosticResponse)
     console.warn = oldWarn
     assert.strictEqual(unknownName.statusCode, 400)
     assert.strictEqual(warnings[1][1].hashName, "unknown", "unrecognized names are not logged verbatim")
@@ -859,6 +925,37 @@ const run = async () => {
     assert.deepStrictEqual(warnings[2][1].inputDiagnostics.mismatchReasons, ["unrecognized_fields", "amount_mismatch"])
     assert.ok(!JSON.stringify(warnings).includes(privatePayloadValue), "diagnostics never expose callback values")
     assert.ok(!JSON.stringify(warnings).includes(diagnosticHashString), "diagnostics never expose signed strings")
+    assert.strictEqual(offerDiagnosticResponse.statusCode, 400)
+    assert.deepStrictEqual(warnings[3][1].inputDiagnostics.fieldPresence, {
+      amount: true,
+      userToken: true,
+      userDetail: true,
+      offerKeys: false,
+      skuId: false,
+      skuAmount: false,
+      skus: false,
+      skusDetail: false,
+      "userDetail.loggedInPhoneNumber": true,
+      "userDetail.isConsented": true,
+    })
+    assert.deepStrictEqual(warnings[3][1].inputDiagnostics.fieldTypes, {
+      payload: "object",
+      amount: "number",
+      userToken: "string",
+      userDetail: "object",
+      "userDetail.loggedInPhoneNumber": "string",
+      "userDetail.isConsented": "boolean",
+    })
+    assert.deepStrictEqual(warnings[3][1].inputDiagnostics.missingFields, [])
+    assert.strictEqual(warnings[3][1].inputDiagnostics.unrecognizedFieldCount, 0)
+    assert.deepStrictEqual(warnings[3][1].inputDiagnostics.emptyFields, ["userDetail.loggedInPhoneNumber"])
+    assert.strictEqual(warnings[3][1].inputDiagnostics.amountMatchesSession, true)
+    assert.strictEqual(warnings[3][1].inputDiagnostics.userTokenMatchesSession, true)
+    assert.strictEqual(warnings[3][1].inputDiagnostics.userCredentialMatchesSession, null)
+    assert.strictEqual(warnings[3][1].inputDiagnostics.signingEnvelopeValid, true)
+    assert.strictEqual(offerDiagnosticResponse.body.inputDiagnostics.signingEnvelopeValid, true)
+    assert.ok(!JSON.stringify(warnings).includes(offerDiagnosticHashString), "offer diagnostics never expose the signed request envelope")
+    assert.ok(!JSON.stringify(warnings).includes(emptyOfferPhone), "offer diagnostics never expose Vault phone values")
 
     for (const [hashName, hashString] of [
       ["payment_source", paymentSourceHashString],

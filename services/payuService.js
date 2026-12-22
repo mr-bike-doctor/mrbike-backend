@@ -462,15 +462,128 @@ const parseV2SigningPayload = hashString => {
   }
 }
 
-const isOfferDetailsPayload = (hashString, session) => {
+const offerDetailsInputDiagnostics = (hashString, session) => {
   const payload = parseV2SigningPayload(hashString)
-  if (!payload || !hasOnlyKeys(payload, new Set(["amount", "userToken", "userDetail"]))) return false
-  if (!amountMatchesSession(payload.amount, session.fields) || String(payload.userToken) !== session.dealerId) return false
-  if (payload.userDetail == null) return true
-  const user = payload.userDetail
-  return hasOnlyKeys(user, new Set(["loggedInPhoneNumber", "isConsented"])) &&
-    matchesSessionPhone(user.loggedInPhoneNumber, session.fields) &&
-    (user.isConsented == null || user.isConsented === false)
+  const rootFields = ["amount", "userToken", "userDetail", "offerKeys", "skuId", "skuAmount", "skus", "skusDetail"]
+  if (!payload) {
+    return {
+      fieldPresence: {
+        ...Object.fromEntries(rootFields.map(field => [field, false])),
+        "userDetail.loggedInPhoneNumber": false,
+        "userDetail.isConsented": false,
+      },
+      fieldTypes: { payload: "invalid_v2_envelope" },
+      missingFields: ["amount", "userToken"],
+      emptyFields: [],
+      unrecognizedFieldCount: 0,
+      amountMatchesSession: false,
+      userTokenMatchesSession: false,
+      userCredentialMatchesSession: null,
+      signingEnvelopeValid: false,
+      mismatchReasons: ["signing_envelope_invalid"],
+    }
+  }
+
+  // PayU CheckoutPro 3.3.3's get_all_offer_details request is built by
+  // payu-sdk 7.12.2 FetchOfferApiRequest. It always serializes the double
+  // amount, serializes userToken when non-null, conditionally adds userDetail
+  // for a non-blank Global Vault phone, and can add offerKeys/SKU fields.
+  // userCredential is not part of this request; it is used for a separate SDK
+  // operation (payment_related_details_for_mobile_sdk).
+  const allowedFields = new Set(rootFields)
+  const fieldPresence = Object.fromEntries(rootFields.map(field => [field, hasOwn(payload, field)]))
+  fieldPresence["userDetail.loggedInPhoneNumber"] = false
+  fieldPresence["userDetail.isConsented"] = false
+  const fieldTypes = { payload: safeFieldType(payload) }
+  addSafeFieldTypes(fieldTypes, payload, "", rootFields)
+  const missingFields = ["amount", "userToken"].filter(field => !hasOwn(payload, field))
+  const emptyFields = []
+  const mismatchReasons = []
+  const addMismatch = reason => {
+    if (!mismatchReasons.includes(reason)) mismatchReasons.push(reason)
+  }
+  let unrecognizedFieldCount = countUnrecognizedFields(payload, allowedFields)
+  if (unrecognizedFieldCount) addMismatch("unrecognized_fields")
+
+  const amountMatches = typeof payload.amount === "number" && amountMatchesSession(payload.amount, session.fields)
+  if (hasOwn(payload, "amount") && (
+    payload.amount == null || (typeof payload.amount === "string" && payload.amount.trim() === "")
+  )) emptyFields.push("amount")
+  if (!hasOwn(payload, "amount")) addMismatch("amount_missing")
+  else if (typeof payload.amount !== "number") addMismatch("amount_type_invalid")
+  if (!amountMatches) addMismatch("amount_mismatch")
+
+  const userTokenMatches = typeof payload.userToken === "string" && payload.userToken === session.dealerId
+  if (hasOwn(payload, "userToken") && (
+    payload.userToken == null || (typeof payload.userToken === "string" && payload.userToken.trim() === "")
+  )) emptyFields.push("userToken")
+  if (!hasOwn(payload, "userToken")) addMismatch("user_token_missing")
+  else if (typeof payload.userToken !== "string") addMismatch("user_token_type_invalid")
+  if (!userTokenMatches) addMismatch("user_token_mismatch")
+
+  if (hasOwn(payload, "userDetail")) {
+    const user = payload.userDetail
+    if (!isPlainObject(user)) {
+      addMismatch("user_detail_not_object")
+    } else {
+      fieldPresence["userDetail.loggedInPhoneNumber"] = hasOwn(user, "loggedInPhoneNumber")
+      fieldPresence["userDetail.isConsented"] = hasOwn(user, "isConsented")
+      addSafeFieldTypes(fieldTypes, user, "userDetail.", ["loggedInPhoneNumber", "isConsented"])
+      const userFields = new Set(["loggedInPhoneNumber", "isConsented"])
+      const unexpectedUserFields = countUnrecognizedFields(user, userFields)
+      if (unexpectedUserFields) {
+        unrecognizedFieldCount += unexpectedUserFields
+        addMismatch("unrecognized_fields")
+      }
+      if (!hasOwn(user, "loggedInPhoneNumber")) missingFields.push("userDetail.loggedInPhoneNumber")
+      if (!hasOwn(user, "isConsented")) missingFields.push("userDetail.isConsented")
+      if (user.loggedInPhoneNumber == null || (
+        typeof user.loggedInPhoneNumber === "string" && user.loggedInPhoneNumber.trim() === ""
+      )) {
+        emptyFields.push("userDetail.loggedInPhoneNumber")
+      }
+      if (user.isConsented == null) emptyFields.push("userDetail.isConsented")
+      // The SDK includes this object only when its stored Vault phone is
+      // non-blank, and always includes a Boolean consent flag (default false).
+      // That phone is a Vault identity and is not required to match the
+      // merchant checkout phone; consent may be either Boolean value.
+      if (typeof user.loggedInPhoneNumber !== "string" || user.loggedInPhoneNumber.trim() === "") {
+        addMismatch("user_detail_phone_invalid")
+      }
+      if (typeof user.isConsented !== "boolean") addMismatch("user_detail_consent_invalid")
+    }
+  }
+
+  // The optional offerKeys/SKU values are produced by the SDK's optional SKU
+  // configuration. They are left opaque here because they do not affect the
+  // amount or dealer identity bound to this pending wallet session.
+  if (hasOwn(payload, "offerKeys") && Array.isArray(payload.offerKeys) && payload.offerKeys.length === 0) {
+    emptyFields.push("offerKeys")
+  }
+  if (hasOwn(payload, "offerKeys") && payload.offerKeys == null) emptyFields.push("offerKeys")
+  for (const field of ["skuId", "skuAmount", "skusDetail"]) {
+    if (hasOwn(payload, field) && (
+      payload[field] == null || (typeof payload[field] === "string" && payload[field].trim() === "")
+    )) emptyFields.push(field)
+  }
+
+  return {
+    fieldPresence,
+    fieldTypes,
+    missingFields,
+    emptyFields,
+    unrecognizedFieldCount,
+    amountMatchesSession: amountMatches,
+    userTokenMatchesSession: userTokenMatches,
+    userCredentialMatchesSession: null,
+    signingEnvelopeValid: true,
+    mismatchReasons,
+  }
+}
+
+const isOfferDetailsPayload = (hashString, session) => {
+  const diagnostics = offerDetailsInputDiagnostics(hashString, session)
+  return { matches: diagnostics.mismatchReasons.length === 0, diagnostics }
 }
 
 const quickPayInputDiagnostics = (hashString, session, key) => {
@@ -544,7 +657,7 @@ const matchesCheckoutProHashSession = ({ hashName, hashString, session, key }) =
   if (hashName === "get_sdk_configuration") {
     return { matches: hashString === `${key}|get_sdk_configuration|GET|`, diagnostics: null }
   }
-  if (hashName === "get_all_offer_details") return { matches: isOfferDetailsPayload(hashString, session), diagnostics: null }
+  if (hashName === "get_all_offer_details") return isOfferDetailsPayload(hashString, session)
   if (hashName === "quickPayEvent") return isQuickPayPayload(hashString, session, key)
 
   const var1 = parseCommandHashString(hashString, key, hashName)
