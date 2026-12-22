@@ -584,7 +584,9 @@ const generateWalletTopupCheckoutProHash = async (req, res) => {
                 ? Math.max(0, Math.min(100, rawInputDiagnostics.unrecognizedFieldCount))
                 : 0,
             amountMatchesSession: rawInputDiagnostics.amountMatchesSession === true,
-            userTokenMatchesSession: rawInputDiagnostics.userTokenMatchesSession === true,
+            userTokenMatchesSession: rawInputDiagnostics.userTokenMatchesSession === null
+                ? null
+                : rawInputDiagnostics.userTokenMatchesSession === true,
             // Offer-details requests do not contain userCredential in PayU's
             // SDK contract, so null is retained as an explicit N/A marker.
             userCredentialMatchesSession: typeof rawInputDiagnostics.userCredentialMatchesSession === "boolean"
@@ -670,13 +672,20 @@ const createOrderForAdd = async (req, res) => {
         // payable checkout for the same dealer and amount.
         const idempotencyKey = suppliedIdempotencyKey || randomBytes(24).toString("hex");
 
-        if (!dealer_id || !amount) {
+        if (!dealer_id || amount === undefined || amount === null || amount === "") {
             return res.status(400).json({ success: false, message: "dealer_id and amount are required" });
         }
 
         const parsedAmount = Number(amount);
-        if (!Number.isFinite(parsedAmount) || parsedAmount < 1) {
-            return res.status(400).json({ success: false, message: "amount must be at least ₹1" });
+        if (!Number.isFinite(parsedAmount)) {
+            return res.status(400).json({ success: false, message: "amount must be a valid number" });
+        }
+        if (parsedAmount < 100) {
+            return res.status(400).json({
+                success: false,
+                code: "WALLET_TOPUP_MINIMUM_NOT_MET",
+                message: "Minimum wallet deposit amount is ₹100.",
+            });
         }
         const topupAmount = Number(parsedAmount.toFixed(2));
 

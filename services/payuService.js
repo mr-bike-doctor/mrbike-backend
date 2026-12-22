@@ -496,7 +496,13 @@ const offerDetailsInputDiagnostics = (hashString, session) => {
   fieldPresence["userDetail.isConsented"] = false
   const fieldTypes = { payload: safeFieldType(payload) }
   addSafeFieldTypes(fieldTypes, payload, "", rootFields)
-  const missingFields = ["amount", "userToken"].filter(field => !hasOwn(payload, field))
+  // CheckoutPro 3.3.3's request builder accepts a nullable userToken and
+  // omits it from the serialized JSON when null. The confirmed amount-only
+  // shape is therefore valid; other tokenless shapes stay rejected.
+  const amountOnlyWithoutUserToken =
+    hasOwn(payload, "amount") && !hasOwn(payload, "userToken") && Object.keys(payload).length === 1
+  const missingFields = ["amount"].filter(field => !hasOwn(payload, field))
+  if (!hasOwn(payload, "userToken") && !amountOnlyWithoutUserToken) missingFields.push("userToken")
   const emptyFields = []
   const mismatchReasons = []
   const addMismatch = reason => {
@@ -513,13 +519,18 @@ const offerDetailsInputDiagnostics = (hashString, session) => {
   else if (typeof payload.amount !== "number") addMismatch("amount_type_invalid")
   if (!amountMatches) addMismatch("amount_mismatch")
 
-  const userTokenMatches = typeof payload.userToken === "string" && payload.userToken === session.dealerId
+  const userTokenMatches = !hasOwn(payload, "userToken")
+    ? null
+    : typeof payload.userToken === "string" && payload.userToken === session.dealerId
   if (hasOwn(payload, "userToken") && (
     payload.userToken == null || (typeof payload.userToken === "string" && payload.userToken.trim() === "")
   )) emptyFields.push("userToken")
-  if (!hasOwn(payload, "userToken")) addMismatch("user_token_missing")
-  else if (typeof payload.userToken !== "string") addMismatch("user_token_type_invalid")
-  if (!userTokenMatches) addMismatch("user_token_mismatch")
+  if (!hasOwn(payload, "userToken")) {
+    if (!amountOnlyWithoutUserToken) addMismatch("user_token_missing")
+  } else {
+    if (typeof payload.userToken !== "string") addMismatch("user_token_type_invalid")
+    if (!userTokenMatches) addMismatch("user_token_mismatch")
+  }
 
   if (hasOwn(payload, "userDetail")) {
     const user = payload.userDetail

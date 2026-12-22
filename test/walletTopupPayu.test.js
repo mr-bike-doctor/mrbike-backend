@@ -328,6 +328,29 @@ const run = async () => {
     const deferred = await invoke(500, true, "wallet-deposit-attempt-8")
     assert.strictEqual(deferred.statusCode, 429)
     assert.ok(Number(deferred.headers["Retry-After"]) > 0)
+
+    // Wallet deposits reject below the minimum before creating a payment row
+    // or generating any hosted/CheckoutPro payment session.
+    const countBeforeMinimumChecks = createCount
+    const checkoutBuildsBeforeMinimumChecks = checkoutBuildCount
+    for (const amount of [99, 99.99]) {
+      const belowMinimum = await invoke(amount, true, `wallet-deposit-min-${String(amount).replace(".", "-")}`)
+      assert.strictEqual(belowMinimum.statusCode, 400, `wallet deposit ₹${amount} is below the minimum`)
+      assert.strictEqual(belowMinimum.body.code, "WALLET_TOPUP_MINIMUM_NOT_MET")
+      assert.strictEqual(belowMinimum.body.message, "Minimum wallet deposit amount is ₹100.")
+    }
+    assert.strictEqual(createCount, countBeforeMinimumChecks, "below-minimum deposits create no payment orders")
+    assert.strictEqual(checkoutBuildCount, checkoutBuildsBeforeMinimumChecks, "below-minimum deposits generate no PayU sessions")
+
+    rows.clear()
+    const minimumDeposit = await invoke(100, true, "wallet-deposit-min-100")
+    assert.strictEqual(minimumDeposit.statusCode, 200, "₹100 wallet deposits are accepted")
+    assert.strictEqual(minimumDeposit.body.checkout.fields.amount, "100.00")
+    rows.clear()
+    const aboveMinimumDeposit = await invoke(101, true, "wallet-deposit-min-101")
+    assert.strictEqual(aboveMinimumDeposit.statusCode, 200, "₹101 wallet deposits are accepted")
+    assert.strictEqual(aboveMinimumDeposit.body.checkout.fields.amount, "101.00")
+
     verifyDeferred = false
     verifyRow = { status: "pending" }
     Payment.findOne = originalFindOne
@@ -508,6 +531,12 @@ const run = async () => {
       generate("get_all_offer_details", allOffersSigningString, { hashType: null }),
       crypto.createHash("sha512").update(`${allOffersSigningString}testsalt`).digest("hex"),
       "get_all_offer_details accepts the resolved SDK V2 request envelope only for this dealer and amount",
+    )
+    const amountOnlyOfferSigningString = `${JSON.stringify({ amount: 500 })}|${v2SigningDate}|`
+    assert.match(
+      generate("get_all_offer_details", amountOnlyOfferSigningString, { hashType: null }),
+      /^[0-9a-f]{128}$/,
+      "the SDK's verified amount-only offer request is accepted when its nullable userToken is omitted",
     )
     const sdkOfferDetailsSigningString = `${JSON.stringify({
       userToken: "dealer1",
@@ -724,6 +753,24 @@ const run = async () => {
       "offer lookup rejects a different dealer token",
     )
     assert.throws(
+      () => generate("get_all_offer_details", `${JSON.stringify({ amount: 500, userToken: null })}|${v2SigningDate}|`, { hashType: null }),
+      error => error.code === "PAYU_HASH_INVALID" &&
+        error.inputDiagnostics.emptyFields.includes("userToken") &&
+        error.inputDiagnostics.amountMatchesSession &&
+        error.inputDiagnostics.userTokenMatchesSession === false,
+      "an explicitly present null userToken is rejected even though the SDK omits a null token",
+    )
+    assert.throws(
+      () => generate("get_all_offer_details", `${JSON.stringify({ amount: 500, offerKeys: ["synthetic-key"] })}|${v2SigningDate}|`, { hashType: null }),
+      error => error.code === "PAYU_HASH_INVALID" &&
+        error.inputDiagnostics.fieldPresence.userToken === false &&
+        error.inputDiagnostics.missingFields.includes("userToken") &&
+        error.inputDiagnostics.userTokenMatchesSession === null &&
+        error.inputDiagnostics.amountMatchesSession &&
+        error.inputDiagnostics.signingEnvelopeValid,
+      "the token-optional exception is limited to the exact amount-only SDK request shape",
+    )
+    assert.throws(
       () => generate("get_all_offer_details", `${JSON.stringify({ amount: 500, userToken: "dealer1", arbitrary: "value" })}|${v2SigningDate}|`, { hashType: null }),
       error => error.code === "PAYU_HASH_INVALID",
       "offer lookup rejects unrecognized client payload fields",
@@ -904,6 +951,20 @@ const run = async () => {
       params: { orderId: "WTOPHASH" }, dealer_id: "dealer1",
       body: { hashName: "get_all_offer_details", hashString: offerDiagnosticHashString, hashType: null },
     }, offerDiagnosticResponse)
+    const nonAmountOnlyTokenlessOfferHashString = `${JSON.stringify({
+      amount: 500,
+      offerKeys: ["synthetic-key"],
+    })}|${v2SigningDate}|`
+    const tokenlessOfferDiagnosticResponse = {
+      statusCode: 200,
+      body: null,
+      status(code) { this.statusCode = code; return this },
+      json(body) { this.body = body; return this },
+    }
+    await generateWalletTopupCheckoutProHash({
+      params: { orderId: "WTOPHASH" }, dealer_id: "dealer1",
+      body: { hashName: "get_all_offer_details", hashString: nonAmountOnlyTokenlessOfferHashString, hashType: null },
+    }, tokenlessOfferDiagnosticResponse)
     console.warn = oldWarn
     assert.strictEqual(unknownName.statusCode, 400)
     assert.strictEqual(warnings[1][1].hashName, "unknown", "unrecognized names are not logged verbatim")
@@ -956,6 +1017,12 @@ const run = async () => {
     assert.strictEqual(offerDiagnosticResponse.body.inputDiagnostics.signingEnvelopeValid, true)
     assert.ok(!JSON.stringify(warnings).includes(offerDiagnosticHashString), "offer diagnostics never expose the signed request envelope")
     assert.ok(!JSON.stringify(warnings).includes(emptyOfferPhone), "offer diagnostics never expose Vault phone values")
+    assert.strictEqual(tokenlessOfferDiagnosticResponse.statusCode, 400)
+    assert.deepStrictEqual(warnings[4][1].inputDiagnostics.missingFields, ["userToken"])
+    assert.strictEqual(warnings[4][1].inputDiagnostics.fieldPresence.userToken, false)
+    assert.strictEqual(warnings[4][1].inputDiagnostics.userTokenMatchesSession, null)
+    assert.deepStrictEqual(warnings[4][1].inputDiagnostics.mismatchReasons, ["user_token_missing"])
+    assert.ok(!JSON.stringify(warnings).includes(nonAmountOnlyTokenlessOfferHashString), "tokenless offer diagnostics never expose the signed request envelope")
 
     for (const [hashName, hashString] of [
       ["payment_source", paymentSourceHashString],
